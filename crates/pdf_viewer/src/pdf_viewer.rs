@@ -3,25 +3,26 @@ mod pdfium_worker;
 
 use std::{
     collections::HashMap,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
 use editor::{EditorSettings, items::entry_git_aware_label_color};
 use file_icons::FileIcons;
 use fs::{Fs, PathEventKind};
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _, future::Shared};
 use gpui::{
-    AnyElement, App, Bounds, Context, Element, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollWheelEvent, Style, Styled, StyledImage, Subscription, Task, WeakEntity,
-    Window, actions, div, img, point, px, size,
+    AnyElement, App, Bounds, ContentMask, Context, Element, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, Font, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, LayoutId, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollWheelEvent, Style, Styled, StyledImage, Subscription, Task,
+    WeakEntity, Window, actions, div, fill, img, point, px, size,
 };
 use persistence::PdfViewerDb;
-use project::{Project, ProjectEntryId, ProjectPath};
+use project::{Project, ProjectEntryId, ProjectPath, search::SearchQuery};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 use ui::{Tooltip, prelude::*};
@@ -30,10 +31,13 @@ use workspace::{
     ItemId, ItemSettings, Pane, Workspace, WorkspaceId, delete_unloaded_items,
     invalid_item_view::InvalidItemView,
     item::{HighlightedText, Item, ProjectItem, SerializableItem, TabContentParams},
+    searchable::{
+        Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
+    },
 };
 
 use crate::page_layout::{Anchor, PageLayout, clamp_zoom, fit_page_zoom, fit_width_zoom};
-use crate::pdfium_worker::{DocumentHandle, PageSize};
+use crate::pdfium_worker::{DocumentHandle, PageFraction, PageSize, PageText};
 
 pub use crate::pdfium_worker::PDFIUM_LIBRARY_PATH_ENV;
 
@@ -97,7 +101,10 @@ pub struct LoadedDocument {
     handle: Arc<DocumentHandle>,
     page_sizes: Vec<PageSize>,
     generation: usize,
+    load_started: Instant,
 }
+
+type DocumentText = Arc<Vec<PageText>>;
 
 enum DocumentState {
     Loading,
@@ -115,6 +122,9 @@ pub struct PdfItem {
     state: DocumentState,
     next_generation: usize,
     reload_task: Option<Task<()>>,
+    /// The text of every page of the document generation it was extracted from. Kept so
+    /// that only the first search of a document waits for extraction.
+    text: Option<(usize, Shared<Task<DocumentText>>)>,
     _watch_task: Task<()>,
 }
 
@@ -174,6 +184,7 @@ impl PdfItem {
             state: DocumentState::Loading,
             next_generation: 0,
             reload_task: None,
+            text: None,
             _watch_task: watch_task,
         };
         this.reload(Duration::ZERO, cx);
@@ -187,6 +198,7 @@ impl PdfItem {
             if !debounce.is_zero() {
                 cx.background_executor().timer(debounce).await;
             }
+            let load_started = Instant::now();
             // Opening the first document loads the PDFium library, so keep it off the
             // main thread.
             let result = cx
@@ -195,7 +207,16 @@ impl PdfItem {
                         .load_bytes(&abs_path)
                         .await
                         .with_context(|| format!("failed to read {}", abs_path.display()))?;
-                    pdfium_worker::open_document(bytes).await
+                    let byte_count = bytes.len();
+                    let read_duration = load_started.elapsed();
+                    let document = pdfium_worker::open_document(bytes).await?;
+                    log::debug!(
+                        "opened {} ({byte_count} bytes, {} pages): read in {read_duration:?}, parsed in {:?}",
+                        abs_path.display(),
+                        document.page_sizes.len(),
+                        load_started.elapsed() - read_duration,
+                    );
+                    anyhow::Ok(document)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -207,6 +228,7 @@ impl PdfItem {
                             handle: document.handle,
                             page_sizes: document.page_sizes,
                             generation,
+                            load_started,
                         }));
                     }
                     // A file that is still being written may fail to parse; keep showing
@@ -231,6 +253,51 @@ impl PdfItem {
             DocumentState::Loaded(document) => Some(document),
             _ => None,
         }
+    }
+
+    /// Extracts the text of the current document, if that hasn't started already. Pages are
+    /// extracted one at a time between renders, so this never holds up what's on screen.
+    fn document_text(&mut self, cx: &mut Context<Self>) -> Option<Shared<Task<DocumentText>>> {
+        let document = self.document()?.clone();
+        if let Some((generation, text)) = &self.text
+            && *generation == document.generation
+        {
+            return Some(text.clone());
+        }
+        let generation = document.generation;
+        let text = cx
+            .background_spawn(async move {
+                let started = Instant::now();
+                let page_count = document.page_sizes.len();
+                // Every page is queued at once; dropping this task drops the requests that
+                // haven't run yet.
+                let pages = futures::future::join_all((0..page_count).map(|page_index| {
+                    pdfium_worker::extract_page_text(document.handle.clone(), page_index)
+                }))
+                .await;
+                let pages = pages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(page_index, page)| {
+                        page.unwrap_or_else(|error| {
+                            log::warn!(
+                                "failed to extract the text of PDF page {}: {error:#}",
+                                page_index + 1
+                            );
+                            PageText::default()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                log::debug!(
+                    "extracted the text of {page_count} PDF pages ({} bytes) in {:?}",
+                    pages.iter().map(PageText::memory_size).sum::<usize>(),
+                    started.elapsed()
+                );
+                Arc::new(pages)
+            })
+            .shared();
+        self.text = Some((generation, text.clone()));
+        Some(text)
     }
 
     fn file_name(&self) -> SharedString {
@@ -299,6 +366,47 @@ struct PendingRender {
     _task: Option<Task<()>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfMatch {
+    generation: usize,
+    page_index: usize,
+    char_range: Range<u32>,
+}
+
+impl PdfMatch {
+    fn position(&self) -> (usize, u32) {
+        (self.page_index, self.char_range.start)
+    }
+}
+
+struct PageMatches {
+    /// Index of each match on the page in the list of all matches.
+    match_indices: Vec<usize>,
+    char_ranges: Vec<Range<u32>>,
+    /// Highlight rectangles of each match, once PDFium has computed them.
+    rects: Option<Vec<Vec<PageFraction>>>,
+    rects_task: Option<Task<()>>,
+}
+
+struct SearchHighlights {
+    generation: usize,
+    match_count: usize,
+    pages: HashMap<usize, PageMatches>,
+    active_match: Option<usize>,
+}
+
+impl SearchHighlights {
+    fn active_match_rects(&self, page_index: usize) -> Option<&[PageFraction]> {
+        let active_match = self.active_match?;
+        let page = self.pages.get(&page_index)?;
+        let position = page
+            .match_indices
+            .iter()
+            .position(|match_index| *match_index == active_match)?;
+        Some(page.rects.as_ref()?.get(position)?.as_slice())
+    }
+}
+
 pub struct PdfView {
     pdf_item: Entity<PdfItem>,
     project: Entity<Project>,
@@ -313,6 +421,14 @@ pub struct PdfView {
     pending_anchor: Option<(Anchor, Point<f32>)>,
     rendered_pages: HashMap<usize, RenderedPage>,
     pending_renders: HashMap<usize, PendingRender>,
+    search: Option<SearchHighlights>,
+    document_generation: Option<usize>,
+    /// A match to scroll into view once its position on the page is known.
+    match_to_reveal: Option<(usize, usize)>,
+    /// Where the last activated match starts, so that the next search continues from
+    /// there. Cleared when the view is scrolled, so the next search starts from the view.
+    search_position: Option<(usize, u32)>,
+    first_paint_logged: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -323,9 +439,25 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let document_generation = pdf_item
+            .read(cx)
+            .document()
+            .map(|document| document.generation);
         let subscriptions = vec![
-            cx.observe(&pdf_item, |_, _, cx| {
+            cx.observe(&pdf_item, |this, pdf_item, cx| {
                 cx.emit(PdfViewEvent::TitleChanged);
+                // Matches refer to characters of a particular version of the document, so
+                // the search bar searches again when it changes.
+                let generation = pdf_item
+                    .read(cx)
+                    .document()
+                    .map(|document| document.generation);
+                if generation != this.document_generation {
+                    this.document_generation = generation;
+                    this.search = None;
+                    this.match_to_reveal = None;
+                    cx.emit(SearchEvent::MatchesInvalidated);
+                }
                 cx.notify();
             }),
             cx.on_release_in(window, |this, window, cx| {
@@ -347,6 +479,11 @@ impl PdfView {
             pending_anchor: None,
             rendered_pages: HashMap::default(),
             pending_renders: HashMap::default(),
+            search: None,
+            document_generation,
+            match_to_reveal: None,
+            search_position: None,
+            first_paint_logged: None,
             _subscriptions: subscriptions,
         }
     }
@@ -444,6 +581,8 @@ impl PdfView {
             return;
         };
         self.pending_anchor = None;
+        self.match_to_reveal = None;
+        self.search_position = None;
         self.scroll.y = top;
         self.clamp_scroll();
         cx.notify();
@@ -473,6 +612,8 @@ impl PdfView {
 
     fn scroll_by(&mut self, delta_x: f32, delta_y: f32, cx: &mut Context<Self>) {
         self.pending_anchor = None;
+        self.match_to_reveal = None;
+        self.search_position = None;
         self.scroll.x += delta_x;
         self.scroll.y += delta_y;
         self.clamp_scroll();
@@ -562,6 +703,7 @@ impl PdfView {
         bounds: Bounds<Pixels>,
         scale_factor: f32,
         images_to_drop: &mut Vec<Arc<RenderImage>>,
+        highlights: &mut Vec<(Bounds<Pixels>, Hsla)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let viewport_width = f32::from(bounds.size.width);
@@ -594,6 +736,7 @@ impl PdfView {
         {
             self.scroll = point(x - viewport_point.x, y - viewport_point.y);
         }
+        self.reveal_match(&layout, viewport_width, viewport_height, &document, cx);
         let (scroll_x, scroll_y) = layout.clamp_scroll(
             (self.scroll.x, self.scroll.y),
             viewport_width,
@@ -636,6 +779,7 @@ impl PdfView {
                 let width = (page.width * scale_factor).round().max(1.0) as u32;
                 let height = (page.height * scale_factor).round().max(1.0) as u32;
                 self.ensure_page_rendered(&document, page_index, width, height, cx);
+                self.ensure_match_rects(&document, page_index, cx);
             }
         }
 
@@ -648,6 +792,51 @@ impl PdfView {
             }
             keep
         });
+
+        if self.first_paint_logged != Some(document.generation)
+            && visible_pages
+                .clone()
+                .all(|page_index| self.rendered_pages.contains_key(&page_index))
+        {
+            self.first_paint_logged = Some(document.generation);
+            log::debug!(
+                "PDF visible pages first painted {:?} after the load started",
+                document.load_started.elapsed()
+            );
+        }
+
+        if let Some(search) = &self.search {
+            let match_color = cx.theme().colors().search_match_background;
+            let active_match_color = cx.theme().colors().search_active_match_background;
+            for page_index in visible_pages.clone() {
+                let (Some(page), Some(page_matches)) =
+                    (layout.pages.get(page_index), search.pages.get(&page_index))
+                else {
+                    continue;
+                };
+                let Some(rects) = &page_matches.rects else {
+                    continue;
+                };
+                for (match_index, match_rects) in page_matches.match_indices.iter().zip(rects) {
+                    let color = if search.active_match == Some(*match_index) {
+                        active_match_color
+                    } else {
+                        match_color
+                    };
+                    for rect in match_rects {
+                        let origin = point(
+                            bounds.origin.x + px(page.x - scroll_x + rect.left * page.width),
+                            bounds.origin.y + px(page.y - scroll_y + rect.top * page.height),
+                        );
+                        let rect_size = size(
+                            px((rect.right - rect.left) * page.width),
+                            px((rect.bottom - rect.top) * page.height),
+                        );
+                        highlights.push((Bounds::new(origin, rect_size), color));
+                    }
+                }
+            }
+        }
 
         let page_background = gpui::white();
         let border_color = cx.theme().colors().border;
@@ -779,6 +968,115 @@ impl PdfView {
         );
     }
 
+    /// Scrolls the match waiting to be revealed into view, once its position is known.
+    fn reveal_match(
+        &mut self,
+        layout: &PageLayout,
+        viewport_width: f32,
+        viewport_height: f32,
+        document: &Arc<LoadedDocument>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((match_index, page_index)) = self.match_to_reveal else {
+            return;
+        };
+        let Some(page) = layout.pages.get(page_index) else {
+            self.match_to_reveal = None;
+            return;
+        };
+        let Some(search) = &self.search else {
+            self.match_to_reveal = None;
+            return;
+        };
+        let Some(page_matches) = search.pages.get(&page_index) else {
+            self.match_to_reveal = None;
+            return;
+        };
+        if page_matches.rects.is_none() {
+            self.ensure_match_rects(document, page_index, cx);
+            return;
+        }
+        self.match_to_reveal = None;
+        let rects = search
+            .active_match_rects(page_index)
+            .filter(|_| search.active_match == Some(match_index))
+            .unwrap_or_default();
+        // Without a position for the match (e.g. PDFium couldn't compute one), show its page.
+        let (left, top, right, bottom) = if rects.is_empty() {
+            (
+                page.x,
+                page.y,
+                page.x + page.width,
+                page.y + page.height.min(viewport_height),
+            )
+        } else {
+            rects.iter().fold(
+                (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+                |(left, top, right, bottom), rect| {
+                    (
+                        left.min(page.x + rect.left * page.width),
+                        top.min(page.y + rect.top * page.height),
+                        right.max(page.x + rect.right * page.width),
+                        bottom.max(page.y + rect.bottom * page.height),
+                    )
+                },
+            )
+        };
+        if top < self.scroll.y || bottom > self.scroll.y + viewport_height {
+            self.scroll.y = (top + bottom) / 2.0 - viewport_height / 2.0;
+        }
+        if left < self.scroll.x || right > self.scroll.x + viewport_width {
+            self.scroll.x = (left + right) / 2.0 - viewport_width / 2.0;
+        }
+    }
+
+    /// Requests the highlight rectangles of the matches on a page, if it has any.
+    fn ensure_match_rects(
+        &mut self,
+        document: &Arc<LoadedDocument>,
+        page_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        if search.generation != document.generation {
+            return;
+        }
+        let Some(page_matches) = search.pages.get_mut(&page_index) else {
+            return;
+        };
+        if page_matches.rects.is_some() || page_matches.rects_task.is_some() {
+            return;
+        }
+        let handle = document.handle.clone();
+        let char_ranges = page_matches.char_ranges.clone();
+        page_matches.rects_task = Some(cx.spawn(async move |this, cx| {
+            let result =
+                pdfium_worker::text_range_rects(handle, page_index, char_ranges.clone()).await;
+            this.update(cx, |this, cx| {
+                let Some(page_matches) = this
+                    .search
+                    .as_mut()
+                    .and_then(|search| search.pages.get_mut(&page_index))
+                    .filter(|page_matches| page_matches.char_ranges == char_ranges)
+                else {
+                    return;
+                };
+                page_matches.rects_task = None;
+                page_matches.rects = Some(result.unwrap_or_else(|error| {
+                    log::error!(
+                        "failed to locate matches on PDF page {}: {error:#}",
+                        page_index + 1
+                    );
+                    Vec::new()
+                }));
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
     fn render_toolbar(&self, page_count: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let current_page = self.current_page().map_or(1, |page| page + 1);
         let zoom_percentage = format!("{}%", (self.zoom * 100.0).round() as i32);
@@ -887,9 +1185,14 @@ impl IntoElement for PdfPagesElement {
     }
 }
 
+struct PdfPagesPrepaint {
+    element: AnyElement,
+    highlights: Vec<(Bounds<Pixels>, Hsla)>,
+}
+
 impl Element for PdfPagesElement {
     type RequestLayoutState = ();
-    type PrepaintState = Option<AnyElement>;
+    type PrepaintState = Option<PdfPagesPrepaint>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -930,29 +1233,47 @@ impl Element for PdfPagesElement {
     ) -> Self::PrepaintState {
         let scale_factor = window.scale_factor();
         let mut images_to_drop = Vec::new();
+        let mut highlights = Vec::new();
         let mut element = self.view.update(cx, |view, cx| {
-            view.layout_pages(bounds, scale_factor, &mut images_to_drop, cx)
+            view.layout_pages(
+                bounds,
+                scale_factor,
+                &mut images_to_drop,
+                &mut highlights,
+                cx,
+            )
         });
         for image in images_to_drop {
             cx.drop_image(image, Some(window));
         }
         element.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
-        Some(element)
+        Some(PdfPagesPrepaint {
+            element,
+            highlights,
+        })
     }
 
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(mut element) = prepaint.take() {
-            element.paint(window, cx);
-        }
+        let Some(mut prepaint) = prepaint.take() else {
+            return;
+        };
+        prepaint.element.paint(window, cx);
+        // Highlights are painted directly rather than as elements, since a common word can
+        // have thousands of matches on screen.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (highlight_bounds, color) in prepaint.highlights {
+                window.paint_quad(fill(highlight_bounds, color));
+            }
+        });
     }
 }
 
@@ -961,6 +1282,237 @@ pub enum PdfViewEvent {
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
+
+impl EventEmitter<SearchEvent> for PdfView {}
+
+impl SearchableItem for PdfView {
+    type Match = PdfMatch;
+
+    fn supported_options(&self) -> SearchOptions {
+        SearchOptions {
+            case: true,
+            word: true,
+            regex: true,
+            replacement: false,
+            selection: false,
+            select_all: false,
+            find_in_results: false,
+        }
+    }
+
+    fn search_bar_visibility_changed(
+        &mut self,
+        visible: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Start extracting text while the query is typed, so the first search is quick.
+        if visible {
+            self.pdf_item
+                .update(cx, |pdf_item, cx| pdf_item.document_text(cx));
+        }
+    }
+
+    fn clear_matches(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            cx.notify();
+        }
+        self.match_to_reveal = None;
+    }
+
+    fn update_matches(
+        &mut self,
+        matches: &[PdfMatch],
+        active_match_index: Option<usize>,
+        _token: SearchToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(generation) = matches.first().map(|search_match| search_match.generation) else {
+            self.clear_matches(window, cx);
+            return;
+        };
+        // Matches are sorted by page, so they are grouped by page rather than looked up
+        // one at a time; a common word can have hundreds of thousands of them.
+        let matches_by_page = || matches.chunk_by(|a, b| a.page_index == b.page_index);
+
+        // The search bar updates the matches each time the active match changes.
+        if let Some(search) = &mut self.search
+            && search.generation == generation
+            && search.match_count == matches.len()
+            && matches_by_page().all(|page_matches| {
+                page_matches.first().is_some_and(|first| {
+                    search.pages.get(&first.page_index).is_some_and(|page| {
+                        page.char_ranges.len() == page_matches.len()
+                            && page.char_ranges.iter().zip(page_matches).all(
+                                |(char_range, search_match)| *char_range == search_match.char_range,
+                            )
+                    })
+                })
+            })
+        {
+            if search.active_match != active_match_index {
+                search.active_match = active_match_index;
+                cx.notify();
+            }
+            return;
+        }
+
+        let mut old_pages = match self.search.take() {
+            Some(search) if search.generation == generation => search.pages,
+            _ => HashMap::default(),
+        };
+        let mut pages: HashMap<usize, PageMatches> = HashMap::default();
+        let mut first_match_index = 0;
+        for page_matches in matches_by_page() {
+            let Some(first) = page_matches.first() else {
+                continue;
+            };
+            let page = pages
+                .entry(first.page_index)
+                .or_insert_with(|| PageMatches {
+                    match_indices: Vec::new(),
+                    char_ranges: Vec::new(),
+                    rects: None,
+                    rects_task: None,
+                });
+            page.match_indices
+                .extend(first_match_index..first_match_index + page_matches.len());
+            page.char_ranges.extend(
+                page_matches
+                    .iter()
+                    .map(|search_match| search_match.char_range.clone()),
+            );
+            first_match_index += page_matches.len();
+        }
+        // Keep the rectangles of pages whose matches are unchanged.
+        for (page_index, page) in &mut pages {
+            if let Some(old_page) = old_pages.remove(page_index)
+                && old_page.char_ranges == page.char_ranges
+            {
+                page.rects = old_page.rects;
+                page.rects_task = old_page.rects_task;
+            }
+        }
+        self.search = Some(SearchHighlights {
+            generation,
+            match_count: matches.len(),
+            pages,
+            active_match: active_match_index,
+        });
+        cx.notify();
+    }
+
+    fn query_suggestion(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> String {
+        String::new()
+    }
+
+    fn activate_match(
+        &mut self,
+        index: usize,
+        matches: &[PdfMatch],
+        _token: SearchToken,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(search_match) = matches.get(index) else {
+            return;
+        };
+        if let Some(search) = &mut self.search {
+            search.active_match = Some(index);
+        }
+        self.search_position = Some(search_match.position());
+        self.match_to_reveal = Some((index, search_match.page_index));
+        // The search bar learns which match is active through this event.
+        cx.emit(SearchEvent::ActiveMatchChanged);
+        cx.notify();
+    }
+
+    fn select_matches(
+        &mut self,
+        _matches: &[PdfMatch],
+        _token: SearchToken,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn replace(
+        &mut self,
+        _: &PdfMatch,
+        _: &SearchQuery,
+        _token: SearchToken,
+        _window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn find_matches(
+        &mut self,
+        query: Arc<SearchQuery>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<PdfMatch>> {
+        let Some((generation, text)) = self.pdf_item.update(cx, |pdf_item, cx| {
+            let generation = pdf_item.document()?.generation;
+            Some((generation, pdf_item.document_text(cx)?))
+        }) else {
+            return Task::ready(Vec::new());
+        };
+        cx.background_spawn(async move {
+            let pages = text.await;
+            let started = Instant::now();
+            let mut matches = Vec::new();
+            for (page_index, page) in pages.iter().enumerate() {
+                for byte_range in query.search_str(&page.text) {
+                    if let Some(char_range) = page.char_range(byte_range) {
+                        matches.push(PdfMatch {
+                            generation,
+                            page_index,
+                            char_range,
+                        });
+                    }
+                }
+            }
+            log::debug!(
+                "found {} PDF matches in {:?}",
+                matches.len(),
+                started.elapsed()
+            );
+            matches
+        })
+    }
+
+    fn active_match_index(
+        &mut self,
+        direction: Direction,
+        matches: &[PdfMatch],
+        _token: SearchToken,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if matches.is_empty() {
+            return None;
+        }
+        let position = self.search_position.or_else(|| {
+            let layout = self.layout.as_ref()?;
+            let first_visible_page = layout
+                .pages_in_span(self.scroll.y, self.scroll.y + 1.0)
+                .start;
+            Some((first_visible_page, 0))
+        })?;
+        Some(match direction {
+            Direction::Next => matches
+                .iter()
+                .position(|search_match| search_match.position() >= position)
+                .unwrap_or(0),
+            Direction::Prev => matches
+                .iter()
+                .rposition(|search_match| search_match.position() <= position)
+                .unwrap_or(matches.len() - 1),
+        })
+    }
+}
 
 impl Focusable for PdfView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1158,6 +1710,14 @@ impl Item for PdfView {
 
     fn buffer_kind(&self, _: &App) -> workspace::item::ItemBufferKind {
         workspace::item::ItemBufferKind::Singleton
+    }
+
+    fn as_searchable(
+        &self,
+        handle: &Entity<Self>,
+        _: &App,
+    ) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(handle.clone()))
     }
 }
 
