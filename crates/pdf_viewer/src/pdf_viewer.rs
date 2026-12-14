@@ -11,7 +11,7 @@ use std::{
 use anyhow::Context as _;
 use editor::{EditorSettings, items::entry_git_aware_label_color};
 use file_icons::FileIcons;
-use fs::Fs;
+use fs::{Fs, PathEventKind};
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, Bounds, Context, Element, ElementId, Entity, EventEmitter, FocusHandle,
@@ -79,8 +79,8 @@ const RELOAD_DEBOUNCE: Duration = Duration::from_millis(150);
 const RERENDER_DEBOUNCE: Duration = Duration::from_millis(80);
 /// Pages within this distance (in viewport heights) of the visible area are rendered
 /// ahead of time and kept in memory.
-const PRERENDER_VIEWPORTS: f32 = 1.0;
-const KEEP_RENDERED_VIEWPORTS: f32 = 3.0;
+const PRERENDER_VIEWPORTS: f32 = 0.5;
+const KEEP_RENDERED_VIEWPORTS: f32 = 1.5;
 
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<PdfView>(cx);
@@ -133,14 +133,27 @@ impl PdfItem {
                 // Watch the parent directory rather than the file itself: tools like LaTeX
                 // often replace the file (write to a temporary path, then rename), which
                 // would silently end a watch on the original file.
-                let Some(parent) = abs_path.parent() else {
+                let (Some(parent), Some(file_name)) = (abs_path.parent(), abs_path.file_name())
+                else {
                     return;
                 };
-                let canonical_path = fs.canonicalize(&abs_path).await.ok();
-                let (mut events, _watcher) = fs.watch(parent, Duration::from_millis(50)).await;
+                // File watchers report resolved paths and only deliver events under the
+                // watched path as given, so watch the directory's canonical path (it may
+                // be or contain a symlink, e.g. /tmp on macOS).
+                let parent = fs
+                    .canonicalize(parent)
+                    .await
+                    .unwrap_or_else(|_| parent.to_path_buf());
+                let watched_path = parent.join(file_name);
+                let (mut events, _watcher) = fs.watch(&parent, Duration::from_millis(50)).await;
                 while let Some(events) = events.next().await {
                     let changed = events.iter().any(|event| {
-                        event.path == abs_path || Some(&event.path) == canonical_path.as_ref()
+                        event.path == watched_path
+                            || event.path == abs_path
+                            // Events were dropped (e.g. during a burst of writes), so the
+                            // file may have changed.
+                            || (event.kind == Some(PathEventKind::Rescan)
+                                && watched_path.starts_with(&event.path))
                     });
                     if changed
                         && this
@@ -174,14 +187,17 @@ impl PdfItem {
             if !debounce.is_zero() {
                 cx.background_executor().timer(debounce).await;
             }
-            let result = async {
-                let bytes = fs
-                    .load_bytes(&abs_path)
-                    .await
-                    .with_context(|| format!("failed to read {}", abs_path.display()))?;
-                pdfium_worker::open_document(bytes).await
-            }
-            .await;
+            // Opening the first document loads the PDFium library, so keep it off the
+            // main thread.
+            let result = cx
+                .background_spawn(async move {
+                    let bytes = fs
+                        .load_bytes(&abs_path)
+                        .await
+                        .with_context(|| format!("failed to read {}", abs_path.display()))?;
+                    pdfium_worker::open_document(bytes).await
+                })
+                .await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(document) => {

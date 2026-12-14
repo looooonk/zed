@@ -25,7 +25,9 @@ futures.workspace = true
 gpui.workspace = true
 image.workspace = true
 log.workspace = true
-pdfium-render.workspace = true
+# Pinned exactly: Cargo.lock is not carried over when this crate is applied to newer
+# upstream releases, and the binding API must match the bundled PDFium build (8179).
+pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_8179", "thread_safe"] }
 project.workspace = true
 settings.workspace = true
 theme_settings.workspace = true

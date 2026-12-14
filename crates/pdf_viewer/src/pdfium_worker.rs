@@ -21,7 +21,7 @@ pub const PDFIUM_LIBRARY_PATH_ENV: &str = "ZED_PDFIUM_LIBRARY_PATH";
 // Rendering is capped so that extreme zoom levels cannot allocate unbounded bitmaps
 // or exceed GPU texture limits. Beyond the cap, pages are upscaled when drawn.
 const MAX_RENDER_SIDE: u32 = 8192;
-const MAX_RENDER_PIXELS: u64 = 32 * 1024 * 1024;
+const MAX_RENDER_PIXELS: u64 = 24 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSize {
@@ -205,32 +205,58 @@ pub struct OpenedDocument {
     pub page_sizes: Vec<PageSize>,
 }
 
+const DEFAULT_PAGE_SIZE: PageSize = PageSize {
+    width: 612.0,
+    height: 792.0,
+};
+
 pub async fn open_document(bytes: Vec<u8>) -> Result<OpenedDocument> {
     let receiver = run_job(move |state| {
         let document = state
             .pdfium
             .load_pdf_from_byte_vec(bytes, None)
             .map_err(pdfium_error)?;
-        let page_sizes = document
-            .pages()
-            .page_sizes()
-            .map_err(pdfium_error)
-            .context("failed to read PDF page sizes")?
-            .into_iter()
-            .map(|rect| PageSize {
-                width: rect.width().value,
-                height: rect.height().value,
-            })
-            .collect::<Vec<_>>();
+        let pages = document.pages();
+        let page_count = pages.len();
+        let mut page_sizes: Vec<PageSize> = Vec::with_capacity(page_count.max(0) as usize);
+        for index in 0..page_count {
+            // One damaged page shouldn't make the whole document unreadable; it gets a
+            // placeholder size and fails to render on its own.
+            let size = match pages.page_size(index) {
+                Ok(rect)
+                    if rect.width().value.is_finite()
+                        && rect.height().value.is_finite()
+                        && rect.width().value > 0.0
+                        && rect.height().value > 0.0 =>
+                {
+                    PageSize {
+                        width: rect.width().value,
+                        height: rect.height().value,
+                    }
+                }
+                result => {
+                    if let Err(error) = result {
+                        log::warn!(
+                            "failed to read the size of PDF page {}: {error:?}",
+                            index + 1
+                        );
+                    }
+                    page_sizes.last().copied().unwrap_or(DEFAULT_PAGE_SIZE)
+                }
+            };
+            page_sizes.push(size);
+        }
         let id = NEXT_DOCUMENT_ID.fetch_add(1, Ordering::Relaxed);
         state.documents.insert(id, document);
-        Ok((id, page_sizes))
+        // The handle is created here rather than by the caller so that, if the caller has
+        // gone away by the time this job finishes, dropping the unsent result still
+        // closes the document.
+        Ok(OpenedDocument {
+            handle: Arc::new(DocumentHandle { id }),
+            page_sizes,
+        })
     });
-    let (id, page_sizes) = receive(receiver).await?;
-    Ok(OpenedDocument {
-        handle: Arc::new(DocumentHandle { id }),
-        page_sizes,
-    })
+    receive(receiver).await
 }
 
 /// Clamps a requested render size so it stays within texture and memory limits,
