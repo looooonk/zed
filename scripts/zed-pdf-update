@@ -1,0 +1,542 @@
+#!/bin/bash
+# zed-pdf-update: install or update the PDF-enabled Zed build (Apple Silicon)
+# from the GitHub releases of the fork.
+#
+# Uses only tools that ship with macOS: curl, ditto, plutil/defaults, shasum,
+# codesign, xattr, launchctl. Written for the system bash (3.2).
+#
+# Usage: zed-pdf-update [options]
+#   --check                   Report installed and latest versions, change nothing.
+#                             Exit status 3 means an update is available.
+#   -y, --yes                 Do not ask for confirmation.
+#   --if-not-running          Skip (exit 0) if Zed is running. For unattended use.
+#   --force                   Install even if the same or a newer build is installed.
+#   --dry-run                 Download and verify, but do not install anything.
+#   --no-cli                  Do not create the `zed` CLI symlink.
+#   --app PATH                App bundle to manage (default: /Applications/Zed.app).
+#   --repo OWNER/NAME         Repository with the releases (default: looooonk/zed).
+#   --install-launch-agent    Install a LaunchAgent that runs
+#                             `zed-pdf-update --yes --if-not-running` daily and at login,
+#                             then continue with a normal update.
+#   --uninstall-launch-agent  Remove the LaunchAgent and exit.
+#   -h, --help                Show this help.
+#
+# Environment: GITHUB_TOKEN (optional, raises the API rate limit),
+# ZED_PDF_APP, ZED_PDF_REPO and ZED_PDF_CI_BRANCH set defaults for the options above.
+
+set -euo pipefail
+
+APP="${ZED_PDF_APP:-/Applications/Zed.app}"
+REPO="${ZED_PDF_REPO:-looooonk/zed}"
+CI_BRANCH="${ZED_PDF_CI_BRANCH:-fork-ci}"
+CACHE_DIR="${ZED_PDF_CACHE_DIR:-$HOME/Library/Caches/zed-pdf-update}"
+BIN_DIR="${ZED_PDF_BIN_DIR:-$HOME/.local/bin}"
+AGENT_LABEL="io.github.zed-pdf-update"
+AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+LOG_FILE="$HOME/Library/Logs/zed-pdf-update.log"
+
+CHECK=false
+YES=false
+IF_NOT_RUNNING=false
+FORCE=false
+DRY_RUN=false
+NO_CLI=false
+INSTALL_AGENT=false
+UNINSTALL_AGENT=false
+
+# State used by the exit handler.
+WORK_DIR=""
+LOCK_HELD=false
+BACKUP_MOVED=false
+INSTALL_DONE=false
+
+usage() {
+    sed -n '2,/^$/{s/^# \{0,1\}//;p;}' "$0" 2>/dev/null ||
+        echo "usage: zed-pdf-update [--check] [--yes] [--if-not-running] [--force] [--dry-run] [--no-cli] [--app PATH] [--repo OWNER/NAME] [--install-launch-agent] [--uninstall-launch-agent]"
+}
+
+log() {
+    if [ -t 1 ]; then
+        echo "$*"
+    else
+        echo "$(date '+%Y-%m-%d %H:%M:%S') $*"
+    fi
+}
+
+warn() { log "warning: $*" >&2; }
+
+die() {
+    log "error: $*" >&2
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) CHECK=true ;;
+        -y | --yes) YES=true ;;
+        --if-not-running) IF_NOT_RUNNING=true ;;
+        --force) FORCE=true ;;
+        --dry-run) DRY_RUN=true ;;
+        --no-cli) NO_CLI=true ;;
+        --install-launch-agent) INSTALL_AGENT=true ;;
+        --uninstall-launch-agent) UNINSTALL_AGENT=true ;;
+        --app)
+            [ $# -ge 2 ] || die "--app needs a path"
+            APP="$2"
+            shift
+            ;;
+        --app=*) APP="${1#--app=}" ;;
+        --repo)
+            [ $# -ge 2 ] || die "--repo needs OWNER/NAME"
+            REPO="$2"
+            shift
+            ;;
+        --repo=*) REPO="${1#--repo=}" ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+APP="${APP%/}"
+case "$APP" in
+    /*.app) ;;
+    *) die "--app must be an absolute path ending in .app, got '$APP'" ;;
+esac
+case "$REPO" in
+    */*) ;;
+    *) die "--repo must look like OWNER/NAME, got '$REPO'" ;;
+esac
+
+API_URL="${ZED_PDF_API_URL:-https://api.github.com/repos/$REPO/releases/latest}"
+SCRIPT_URL="${ZED_PDF_SCRIPT_URL:-https://raw.githubusercontent.com/$REPO/$CI_BRANCH/scripts/zed-pdf-update}"
+BACKUP="$CACHE_DIR/Zed.app.previous"
+LOCK_DIR="$CACHE_DIR/lock"
+
+on_exit() {
+    local status=$?
+    if [ "$BACKUP_MOVED" = true ] && [ "$INSTALL_DONE" != true ] && [ ! -e "$APP" ] && [ -d "$BACKUP" ]; then
+        warn "installation failed; restoring the previous app"
+        mv "$BACKUP" "$APP" || warn "could not restore; the previous app is at $BACKUP"
+    fi
+    if [ -n "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+    if [ "$LOCK_HELD" = true ]; then
+        rm -rf "$LOCK_DIR"
+    fi
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+acquire_lock() {
+    mkdir -p "$CACHE_DIR"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        local pid
+        pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            return 1
+        fi
+        rm -rf "$LOCK_DIR"
+        mkdir "$LOCK_DIR" 2>/dev/null || return 1
+    fi
+    echo $$ >"$LOCK_DIR/pid"
+    LOCK_HELD=true
+}
+
+# fetch URL [OUTPUT]: download with a few retries (the network may not be up yet at login).
+fetch() {
+    local url="$1" out="${2:-}" attempt=1
+    while :; do
+        if [ -n "$out" ]; then
+            if curl -fsSL --connect-timeout 20 -o "$out" "$url"; then return 0; fi
+        else
+            if curl -fsSL --connect-timeout 20 "$url"; then return 0; fi
+        fi
+        [ "$attempt" -ge 3 ] && return 1
+        attempt=$((attempt + 1))
+        sleep 10
+    done
+}
+
+fetch_release_json() {
+    local attempt=1
+    while :; do
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if curl -fsSL --connect-timeout 20 -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer $GITHUB_TOKEN" "$API_URL"; then return 0; fi
+        else
+            if curl -fsSL --connect-timeout 20 -H "Accept: application/vnd.github+json" "$API_URL"; then return 0; fi
+        fi
+        [ "$attempt" -ge 3 ] && return 1
+        attempt=$((attempt + 1))
+        sleep 10
+    done
+}
+
+# json_strings KEY: print every "KEY": "value" string value found on stdin.
+json_strings() {
+    grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | sed 's/.*"\([^"]*\)"$/\1/' || true
+}
+
+plist_get() {
+    local plist="$1" key="$2"
+    [ -f "$plist" ] || return 0
+    plutil -extract "$key" raw -o - "$plist" 2>/dev/null ||
+        defaults read "${plist%.plist}" "$key" 2>/dev/null ||
+        true
+}
+
+# version_gt A B: true if dotted version A is greater than B.
+version_gt() {
+    local a="$1" b="$2" x y
+    while [ -n "$a" ] || [ -n "$b" ]; do
+        x="${a%%.*}"
+        y="${b%%.*}"
+        if [ "$a" = "$x" ]; then a=""; else a="${a#*.}"; fi
+        if [ "$b" = "$y" ]; then b=""; else b="${b#*.}"; fi
+        x="${x%%[!0-9]*}"
+        y="${y%%[!0-9]*}"
+        x=$((10#${x:-0}))
+        y=$((10#${y:-0}))
+        if [ "$x" -gt "$y" ]; then return 0; fi
+        if [ "$x" -lt "$y" ]; then return 1; fi
+    done
+    return 1
+}
+
+zed_running() {
+    pgrep -f "$APP/Contents/MacOS/zed" >/dev/null 2>&1
+}
+
+confirm() {
+    if [ "$YES" = true ]; then
+        return 0
+    fi
+    # Read from the terminal, not stdin: stdin is the script itself with `curl | bash`.
+    if ! (: </dev/tty) 2>/dev/null; then
+        die "no terminal to confirm on; re-run with --yes"
+    fi
+    local answer
+    printf '%s [y/N] ' "$1" >/dev/tty
+    read -r answer </dev/tty || answer=""
+    case "$answer" in
+        y | Y | yes | YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+notify() {
+    osascript -e "display notification \"$1\" with title \"Zed PDF update\"" >/dev/null 2>&1 || true
+}
+
+xml_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+# Put this script at $BIN_DIR/zed-pdf-update so the command and the LaunchAgent have a stable copy.
+SELF_INSTALLED=false
+self_install() {
+    local dest="$BIN_DIR/zed-pdf-update" src="${BASH_SOURCE[0]:-}" tmp
+    if [ "$SELF_INSTALLED" = true ]; then
+        return 0
+    fi
+    SELF_INSTALLED=true
+    mkdir -p "$BIN_DIR"
+    tmp="$dest.tmp.$$"
+    if [ -n "$src" ] && [ -f "$src" ] && grep -q 'zed-pdf-update' "$src"; then
+        if [ -f "$dest" ] && [ "$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")" = "$(cd "$BIN_DIR" && pwd -P)/zed-pdf-update" ]; then
+            return 0
+        fi
+        cp "$src" "$tmp"
+    else
+        fetch "$SCRIPT_URL" "$tmp" || {
+            rm -f "$tmp"
+            die "could not download $SCRIPT_URL"
+        }
+        head -n 1 "$tmp" | grep -q '^#!' || {
+            rm -f "$tmp"
+            die "downloaded $SCRIPT_URL does not look like a script"
+        }
+    fi
+    if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    chmod 0755 "$tmp"
+    mv "$tmp" "$dest"
+    log "Installed $dest"
+}
+
+install_launch_agent() {
+    local script="$BIN_DIR/zed-pdf-update" extra=""
+    self_install
+    if [ "$NO_CLI" = true ]; then
+        extra="        <string>--no-cli</string>
+"
+    fi
+    mkdir -p "$(dirname "$AGENT_PLIST")" "$(dirname "$LOG_FILE")"
+    cat >"$AGENT_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$AGENT_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>$(xml_escape "$script")</string>
+        <string>--yes</string>
+        <string>--if-not-running</string>
+        <string>--app</string>
+        <string>$(xml_escape "$APP")</string>
+        <string>--repo</string>
+        <string>$(xml_escape "$REPO")</string>
+${extra}    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>12</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$(xml_escape "$LOG_FILE")</string>
+    <key>StandardErrorPath</key>
+    <string>$(xml_escape "$LOG_FILE")</string>
+</dict>
+</plist>
+EOF
+    plutil -lint "$AGENT_PLIST" >/dev/null || die "generated $AGENT_PLIST is invalid"
+    launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1 ||
+        launchctl unload "$AGENT_PLIST" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null ||
+        launchctl load -w "$AGENT_PLIST" ||
+        die "could not load $AGENT_PLIST"
+    log "Installed LaunchAgent $AGENT_PLIST (daily at 12:00 and at login; log: $LOG_FILE)"
+}
+
+uninstall_launch_agent() {
+    launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1 ||
+        launchctl unload "$AGENT_PLIST" >/dev/null 2>&1 || true
+    if [ -f "$AGENT_PLIST" ]; then
+        rm -f "$AGENT_PLIST"
+        log "Removed LaunchAgent $AGENT_PLIST"
+    else
+        log "No LaunchAgent installed"
+    fi
+}
+
+# Link `zed` to the bundled CLI, like Zed's install.sh does (~/.local/bin/zed).
+ensure_cli_link() {
+    local cli="$APP/Contents/MacOS/cli" link resolved
+    for link in /usr/local/bin/zed /opt/homebrew/bin/zed "$BIN_DIR/zed"; do
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$cli" ]; then
+            log "zed CLI: $link -> $cli"
+            return 0
+        fi
+    done
+    if [ -e "$BIN_DIR/zed" ] && [ ! -L "$BIN_DIR/zed" ]; then
+        warn "$BIN_DIR/zed exists and is not a symlink; leaving it alone"
+        return 0
+    fi
+    mkdir -p "$BIN_DIR"
+    ln -sf "$cli" "$BIN_DIR/zed"
+    log "Linked $BIN_DIR/zed -> $cli"
+    case ":$PATH:" in
+        *":$BIN_DIR:"*)
+            resolved="$(command -v zed || true)"
+            if [ -n "$resolved" ] && [ "$resolved" != "$BIN_DIR/zed" ]; then
+                warn "\`zed\` on your PATH is $resolved, which comes before $BIN_DIR/zed"
+            fi
+            ;;
+        *) log "Add $BIN_DIR to your PATH to use the \`zed\` command, e.g.: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+
+if [ "$UNINSTALL_AGENT" = true ]; then
+    uninstall_launch_agent
+    exit 0
+fi
+
+[ "$(uname -s)" = Darwin ] || die "this script only runs on macOS"
+[ "$(uname -m)" = arm64 ] || die "only Apple Silicon (arm64) builds are published"
+
+if ! acquire_lock; then
+    log "Another zed-pdf-update is running; exiting"
+    exit 0
+fi
+
+if [ "$INSTALL_AGENT" = true ] && [ "$DRY_RUN" != true ]; then
+    install_launch_agent
+fi
+
+# Latest release.
+release_json="$(fetch_release_json)" || die "could not query $API_URL"
+remote_tag="$(printf '%s\n' "$release_json" | json_strings tag_name | head -n 1 || true)"
+[ -n "$remote_tag" ] || die "no tag_name in the response from $API_URL"
+asset_urls="$(printf '%s\n' "$release_json" | json_strings browser_download_url)"
+zip_url="$(printf '%s\n' "$asset_urls" | grep -E -- '-aarch64\.zip$' | head -n 1 || true)"
+sha_url="$(printf '%s\n' "$asset_urls" | grep -E -- '-aarch64\.zip\.sha256$' | head -n 1 || true)"
+id_url="$(printf '%s\n' "$asset_urls" | grep -E -- '/build-id\.txt$' | head -n 1 || true)"
+[ -n "$zip_url" ] || die "release $remote_tag has no *-aarch64.zip asset"
+[ -n "$sha_url" ] || die "release $remote_tag has no *-aarch64.zip.sha256 asset"
+remote_version="${remote_tag#pdf-}"
+remote_version="${remote_version#v}"
+remote_build=""
+if [ -n "$id_url" ]; then
+    remote_build="$(fetch "$id_url" | head -n 1 | tr -d '[:space:]')" || remote_build=""
+fi
+remote_build="${remote_build:-$remote_tag}"
+
+# Installed app.
+plist="$APP/Contents/Info.plist"
+installed_version=""
+installed_build=""
+installed_id=""
+if [ -d "$APP" ]; then
+    installed_version="$(plist_get "$plist" CFBundleShortVersionString)"
+    installed_build="$(plist_get "$plist" ZedPDFBuildID)"
+    installed_id="$(plist_get "$plist" CFBundleIdentifier)"
+fi
+
+log "Latest release:  $remote_tag (build $remote_build) from github.com/$REPO"
+if [ ! -d "$APP" ]; then
+    log "Installed:       nothing at $APP"
+elif [ -n "$installed_build" ]; then
+    log "Installed:       Zed $installed_version with PDF viewer (build $installed_build) at $APP"
+else
+    log "Installed:       Zed ${installed_version:-?} (not the PDF build) at $APP"
+fi
+if [ -n "$installed_id" ] && [ "$installed_id" != "dev.zed.Zed" ]; then
+    warn "$APP has bundle identifier $installed_id, not dev.zed.Zed"
+fi
+
+update_needed=true
+if [ -d "$APP" ] && [ "$installed_build" = "$remote_build" ]; then
+    update_needed=false
+    reason="already up to date"
+elif [ -d "$APP" ] && [ -n "$installed_version" ] && version_gt "$installed_version" "$remote_version"; then
+    update_needed=false
+    reason="installed version $installed_version is newer than $remote_version; use --force to downgrade"
+fi
+if [ "$FORCE" = true ]; then
+    update_needed=true
+fi
+
+if [ "$CHECK" = true ]; then
+    if [ "$update_needed" = true ]; then
+        log "Update available: $remote_tag"
+        exit 3
+    fi
+    log "No update: $reason"
+    exit 0
+fi
+
+if [ "$update_needed" != true ]; then
+    log "Nothing to do: $reason"
+    if [ "$DRY_RUN" != true ]; then
+        self_install
+        if [ "$NO_CLI" != true ] && [ -d "$APP" ]; then
+            ensure_cli_link
+        fi
+    fi
+    exit 0
+fi
+
+if [ "$IF_NOT_RUNNING" = true ] && zed_running; then
+    log "Zed is running; skipping the update to $remote_tag until it is not"
+    notify "Zed $remote_version with PDF viewer is available. Quit Zed and run zed-pdf-update to install it."
+    exit 0
+fi
+
+if [ "$DRY_RUN" != true ]; then
+    if [ -d "$APP" ]; then
+        confirm "Replace $APP (Zed ${installed_version:-?}) with Zed $remote_version with PDF viewer?" || die "cancelled"
+    else
+        confirm "Install Zed $remote_version with PDF viewer to $APP?" || die "cancelled"
+    fi
+fi
+
+# Download and verify.
+WORK_DIR="$(mktemp -d "$CACHE_DIR/work.XXXXXX")"
+zip_name="$(basename "$zip_url")"
+log "Downloading $zip_name"
+fetch "$zip_url" "$WORK_DIR/$zip_name" || die "download failed: $zip_url"
+fetch "$sha_url" "$WORK_DIR/$zip_name.sha256" || die "download failed: $sha_url"
+expected_sha="$(awk 'NR == 1 { print $1 }' "$WORK_DIR/$zip_name.sha256" | tr 'A-F' 'a-f')"
+actual_sha="$(shasum -a 256 "$WORK_DIR/$zip_name" | awk '{ print $1 }')"
+if [ -z "$expected_sha" ] || [ "$expected_sha" != "$actual_sha" ]; then
+    die "sha256 mismatch for $zip_name: expected '$expected_sha', got '$actual_sha'"
+fi
+log "sha256 OK ($actual_sha)"
+
+mkdir "$WORK_DIR/extract"
+ditto -x -k "$WORK_DIR/$zip_name" "$WORK_DIR/extract" || die "could not extract $zip_name"
+new_app="$WORK_DIR/extract/Zed.app"
+[ -d "$new_app" ] || die "$zip_name does not contain Zed.app"
+new_version="$(plist_get "$new_app/Contents/Info.plist" CFBundleShortVersionString)"
+new_build="$(plist_get "$new_app/Contents/Info.plist" ZedPDFBuildID)"
+[ -n "$new_version" ] || die "downloaded Zed.app has no CFBundleShortVersionString"
+xattr -dr com.apple.quarantine "$new_app" 2>/dev/null || true
+codesign --verify --deep --strict "$new_app" || die "downloaded Zed.app fails code signature verification"
+log "Verified Zed.app $new_version (build ${new_build:-unknown})"
+
+if [ "$DRY_RUN" = true ]; then
+    log "Dry run: would replace $APP with Zed $new_version (previous app backed up to $BACKUP)"
+    exit 0
+fi
+
+if zed_running; then
+    if [ "$IF_NOT_RUNNING" = true ]; then
+        log "Zed started while downloading; skipping the update"
+        exit 0
+    fi
+    warn "Zed is running. It keeps running the old version until you restart it."
+fi
+
+# Replace, keeping the previous app for rollback.
+mkdir -p "$(dirname "$APP")"
+if [ -d "$APP" ]; then
+    rm -rf "$BACKUP"
+    mv "$APP" "$BACKUP" ||
+        die "could not move $APP aside. If macOS said 'Operation not permitted', allow your terminal in System Settings > Privacy & Security > App Management (or move Zed.app to the Trash in Finder) and run again."
+    BACKUP_MOVED=true
+fi
+mv "$new_app" "$APP" || die "could not install to $APP"
+INSTALL_DONE=true
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+log "Installed Zed $new_version with PDF viewer to $APP"
+if [ "$BACKUP_MOVED" = true ]; then
+    log "Previous app saved to $BACKUP"
+fi
+if [ "$IF_NOT_RUNNING" = true ]; then
+    notify "Updated Zed to $new_version with PDF viewer."
+fi
+
+self_install
+if [ "$NO_CLI" != true ]; then
+    ensure_cli_link
+fi

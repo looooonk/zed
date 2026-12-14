@@ -1,0 +1,264 @@
+# Builds upstream Zed's latest stable release plus the pdf-viewer branch for
+# macOS on Apple Silicon and publishes it as the release pdf-<upstream tag>.
+#
+# The source tree is rebuilt from scratch in the runner on every run
+# (scripts/prepare-source.sh); nothing is pushed back to the repository.
+name: Build Zed with PDF viewer
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream stable tag to build, e.g. v0.233.10 (empty: latest upstream stable release)"
+        required: false
+        type: string
+        default: ""
+      force:
+        description: "Rebuild and replace the release even if it already exists"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-zed-pdf
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM_REPO: zed-industries/zed
+  FORK_BRANCH: pdf-viewer
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # re-enable this workflow so the schedule is not disabled for inactivity
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      latest: ${{ steps.resolve.outputs.latest }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Resolve the upstream tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          upstream_latest="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)"
+          tag="${INPUT_TAG:-$upstream_latest}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$tag' is not a stable upstream tag like v0.233.10"
+            exit 1
+          fi
+          release_tag="pdf-$tag"
+
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" --silent 2>api-error.txt; then
+            exists=true
+          elif grep -q "HTTP 404" api-error.txt; then
+            exists=false
+          else
+            cat api-error.txt >&2
+            exit 1
+          fi
+
+          if [[ "$exists" == false || "${INPUT_FORCE:-false}" == true ]]; then
+            build=true
+          else
+            build=false
+          fi
+          latest=false
+          if [[ "$tag" == "$upstream_latest" ]]; then
+            latest=true
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "release_tag=$release_tag"
+            echo "latest=$latest"
+            echo "build=$build"
+          } >>"$GITHUB_OUTPUT"
+          echo "Upstream latest stable: $upstream_latest. Target: $tag. Release $release_tag exists: $exists. Build: $build." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub disables schedules in repositories without recent activity.
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable" ||
+            echo "::warning::could not re-enable the workflow"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: macos-15 # Apple Silicon (arm64)
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+      FORCE: ${{ inputs.force }}
+      # PDFium from bblanchon/pdfium-binaries. pdfium-render 0.9.7 targets this API.
+      # When bumping PDFIUM_VERSION, clear PDFIUM_SHA256; the log prints the new value to pin.
+      PDFIUM_VERSION: "8179"
+      PDFIUM_SHA256: "44b7c6f55dd33454d0909728bd0adf6c86a8e141b36f07a6b6f50e228e1dfb46"
+      # Compiled in via option_env! in crates/auto_update: disables Zed's own
+      # updater, which would otherwise replace this build with official Zed.
+      ZED_UPDATE_EXPLANATION: "This is a PDF-enabled fork build; updates come from github.com/${{ github.repository }} releases (run zed-pdf-update)"
+      # Fit the 3-core, 7 GB RAM, ~14 GB disk runner. Upstream uses debug = "limited"
+      # and thin LTO; no debug info and no cross-crate LTO keep memory, disk and time down.
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "10"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out the CI scripts
+        uses: actions/checkout@v5
+        with:
+          path: ci
+
+      - name: Free disk space
+        continue-on-error: true
+        timeout-minutes: 20
+        run: ci/scripts/free-disk-space-mac.sh
+
+      - name: Runner info
+        run: |
+          sw_vers
+          uname -m
+          echo "CPUs: $(sysctl -n hw.ncpu), memory: $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Ensure the Metal toolchain is installed
+        run: |
+          # gpui compiles its shaders with `xcrun metal`; Xcode 26 ships it separately.
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+
+      - name: Prepare source (upstream ${{ env.TAG }} + ${{ env.FORK_BRANCH }})
+        id: source
+        env:
+          FORK_REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: ci/scripts/prepare-source.sh "$TAG" zed-src
+
+      - name: Check the release channel
+        run: |
+          channel="$(tr -d '[:space:]' < zed-src/crates/zed/RELEASE_CHANNEL)"
+          if [[ "$channel" != stable ]]; then
+            echo "::error::crates/zed/RELEASE_CHANNEL is '$channel', expected 'stable'"
+            exit 1
+          fi
+
+      - name: Install the Rust toolchain
+        working-directory: zed-src
+        run: |
+          # Install what rust-toolchain.toml lists (rustup >= 1.28; older versions: rustup show).
+          rustup toolchain install || rustup show
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          # Make it the default too, so rust-cache keys on the right rustc version.
+          rustup default "$channel"
+          rustc --version
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: zed-src -> target
+          prefix-key: v1-zed-pdf-macos-aarch64
+          cache-on-failure: true
+
+      - name: Set up Node (bundle-mac installs dmg-license with npm)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Fetch dependencies
+        working-directory: zed-src
+        # Also adds the pdf_viewer dependencies to Cargo.lock (it is not part of the
+        # patch), so that script/generate-licenses does not see cargo output on stderr.
+        run: cargo fetch --target aarch64-apple-darwin
+
+      - name: Build and bundle (upstream script/bundle-mac)
+        working-directory: zed-src
+        # Without signing secrets, bundle-mac ad-hoc signs and skips notarization.
+        run: ./script/bundle-mac aarch64-apple-darwin
+
+      - name: Add PDFium, sign, verify and package
+        env:
+          FORK_SHA: ${{ steps.source.outputs.fork_sha }}
+        run: |
+          export BUILD_ID="$RELEASE_TAG+${FORK_SHA:0:12}.r$GITHUB_RUN_NUMBER"
+          ci/scripts/package-mac.sh zed-src "$TAG" dist
+          df -h /
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RELEASE_TAG }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ needs.resolve.outputs.latest }}
+          FORK_SHA: ${{ steps.source.outputs.fork_sha }}
+          BASE_TAG: ${{ steps.source.outputs.base_tag }}
+          MODE: ${{ steps.source.outputs.mode }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          if [[ "$MODE" == patched ]]; then
+            how="applied onto $TAG with \`git apply --3way\` (branch based on $BASE_TAG; Cargo.lock re-resolved)"
+          else
+            how="built as is (branch based on $TAG)"
+          fi
+          version="${TAG#v}"
+          cat >notes.md <<EOF
+          Zed $TAG (upstream stable) with the native PDF viewer. macOS on Apple Silicon only.
+
+          - Upstream release notes: https://github.com/$UPSTREAM_REPO/releases/tag/$TAG and https://zed.dev/releases/stable/$version
+          - \`$FORK_BRANCH\` commit [\`${FORK_SHA:0:12}\`]($repo_url/commit/$FORK_SHA), $how
+          - PDFium chromium/$PDFIUM_VERSION ([bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries))
+          - Build ID: \`$(cat dist/build-id.txt)\` ([workflow run]($repo_url/actions/runs/$GITHUB_RUN_ID))
+
+          The app is ad-hoc signed, not notarized. Install or update with:
+
+          \`\`\`
+          /bin/bash -c "\$(curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$DEFAULT_BRANCH/scripts/zed-pdf-update)"
+          \`\`\`
+
+          If you download the zip or dmg with a browser instead, run \`xattr -dr com.apple.quarantine /Applications/Zed.app\` after installing.
+          EOF
+
+          if [[ "${FORCE:-false}" == true ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Replacing the existing release $RELEASE_TAG"
+            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
+
+          gh release create "$RELEASE_TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Zed $TAG with PDF viewer" \
+            --notes-file notes.md \
+            --latest="$LATEST"
+          echo "Published $repo_url/releases/tag/$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
