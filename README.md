@@ -49,6 +49,22 @@ run `brew uninstall --cask zed` first (without `--zap`), or a later `brew upgrad
 The app is ad-hoc signed, not notarized. If you download the zip or dmg with a browser instead, run
 `xattr -dr com.apple.quarantine /Applications/Zed.app` after installing.
 
+## Using the viewer
+
+Open a `.pdf` from the project panel or the file finder. The view reloads when the file changes on disk
+(for example after a LaTeX build) and keeps its zoom and position.
+
+- `cmd-f` opens Zed's search bar. Case, whole-word and regex options work, `enter`/`shift-enter` or
+  `cmd-g`/`cmd-shift-g` step through matches. Words split by a hyphen at a line break are found whole.
+- `cmd-=`/`cmd--` zoom, `cmd-0` fits the width, `cmd-shift-0` fits a page, `cmd-1` is actual size.
+  `cmd`+scroll and pinch zoom around the pointer.
+- `left`/`right` go to the previous/next page, `home`/`end` (or `cmd-up`/`cmd-down`) to the first/last,
+  `space`/`shift-space` scroll by a screen.
+
+To see how long opening, the first paint, text extraction and searches take, quit Zed and start it with
+`ZED_LOG=pdf_viewer=debug /Applications/Zed.app/Contents/MacOS/zed`. The times go to
+`~/Library/Logs/Zed/Zed.log`.
+
 ## Updates
 
 Zed's built-in updater is compiled out. "Check for Updates" points to `zed-pdf-update` instead.
