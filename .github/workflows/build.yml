@@ -48,6 +48,7 @@ jobs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       latest: ${{ steps.resolve.outputs.latest }}
       build: ${{ steps.resolve.outputs.build }}
+      replace: ${{ steps.resolve.outputs.replace }}
     steps:
       - name: Resolve the upstream tag
         id: resolve
@@ -74,10 +75,29 @@ jobs:
             exit 1
           fi
 
-          if [[ "$exists" == false || "${INPUT_FORCE:-false}" == true ]]; then
+          # A release records the pdf-viewer commit it was built from in its notes, so a
+          # push to the branch rebuilds the current upstream release.
+          fork_sha="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/heads/$FORK_BRANCH" | cut -f1)"
+          if [[ -z "$fork_sha" ]]; then
+            echo "::error::branch $FORK_BRANCH not found"
+            exit 1
+          fi
+          branch_changed=false
+          if [[ "$exists" == true ]]; then
+            release_body="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" --jq .body)"
+            if ! grep -qF "${fork_sha:0:12}" <<<"$release_body"; then
+              branch_changed=true
+            fi
+          fi
+
+          if [[ "$exists" == false || "$branch_changed" == true || "${INPUT_FORCE:-false}" == true ]]; then
             build=true
           else
             build=false
+          fi
+          replace=false
+          if [[ "$exists" == true && "$build" == true ]]; then
+            replace=true
           fi
           latest=false
           if [[ "$tag" == "$upstream_latest" ]]; then
@@ -89,8 +109,9 @@ jobs:
             echo "release_tag=$release_tag"
             echo "latest=$latest"
             echo "build=$build"
+            echo "replace=$replace"
           } >>"$GITHUB_OUTPUT"
-          echo "Upstream latest stable: $upstream_latest. Target: $tag. Release $release_tag exists: $exists. Build: $build." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Upstream latest stable: $upstream_latest. Target: $tag. Release $release_tag exists: $exists. $FORK_BRANCH at ${fork_sha:0:12}, changed since that release: $branch_changed. Build: $build." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the schedule enabled
         if: github.event_name == 'schedule'
@@ -111,7 +132,7 @@ jobs:
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
       RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
-      FORCE: ${{ inputs.force }}
+      REPLACE: ${{ needs.resolve.outputs.replace }}
       # PDFium from bblanchon/pdfium-binaries. pdfium-render 0.9.7 targets this API.
       # When bumping PDFIUM_VERSION, clear PDFIUM_SHA256; the log prints the new value to pin.
       PDFIUM_VERSION: "8179"
@@ -250,7 +271,7 @@ jobs:
           If you download the zip or dmg with a browser instead, run \`xattr -dr com.apple.quarantine /Applications/Zed.app\` after installing.
           EOF
 
-          if [[ "${FORCE:-false}" == true ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [[ "$REPLACE" == true ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Replacing the existing release $RELEASE_TAG"
             gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
           fi

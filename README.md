@@ -10,7 +10,8 @@ release automation. The editor code lives on the `pdf-viewer` branch.
 
 - `pdf-viewer` is an upstream stable tag plus our commits. `crates/pdf_viewer/UPSTREAM_BASE` names that tag.
 - `.github/workflows/build.yml` runs every 6 hours and on demand. It looks up the latest upstream stable
-  release (for example `v0.233.10`). If the release `pdf-v0.233.10` does not exist yet, it:
+  release (for example `v0.233.10`). If the release `pdf-v0.233.10` does not exist yet, or `pdf-viewer` has
+  new commits since that release was built (each release records the commit in its notes), it:
   1. builds the source tree in the runner with `scripts/prepare-source.sh` (shallow fetches only). If the
      branch is based on that tag, it is used as is. Otherwise the diff `UPSTREAM_BASE..pdf-viewer`, minus
      `Cargo.lock`, is applied onto the new tag with `git apply --3way`;
@@ -24,8 +25,7 @@ release automation. The editor code lives on the `pdf-viewer` branch.
   Release tags start with `pdf-`, never `v`, so upstream's workflows are not triggered.
 
 To run it by hand: Actions > Build Zed with PDF viewer > Run workflow. `tag` builds a specific upstream
-stable tag. `force` rebuilds and replaces an existing release. Use it after you push changes to
-`pdf-viewer` when there is no new upstream release.
+stable tag. `force` rebuilds and replaces an existing release even when nothing changed.
 
 ## Install
 
