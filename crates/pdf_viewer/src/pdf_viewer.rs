@@ -255,8 +255,8 @@ impl PdfItem {
         }
     }
 
-    /// Extracts the text of the current document, if that hasn't started already. Pages are
-    /// extracted one at a time between renders, so this never holds up what's on screen.
+    /// Pages are extracted one at a time between renders, so this never holds up what's on
+    /// screen.
     fn document_text(&mut self, cx: &mut Context<Self>) -> Option<Shared<Task<DocumentText>>> {
         let document = self.document()?.clone();
         if let Some((generation, text)) = &self.text
@@ -968,7 +968,6 @@ impl PdfView {
         );
     }
 
-    /// Scrolls the match waiting to be revealed into view, once its position is known.
     fn reveal_match(
         &mut self,
         layout: &PageLayout,
@@ -1030,7 +1029,6 @@ impl PdfView {
         }
     }
 
-    /// Requests the highlight rectangles of the matches on a page, if it has any.
     fn ensure_match_rects(
         &mut self,
         document: &Arc<LoadedDocument>,
@@ -1332,6 +1330,10 @@ impl SearchableItem for PdfView {
             self.clear_matches(window, cx);
             return;
         };
+        // After a reload, the search bar keeps the old matches until it has searched again.
+        if Some(generation) != self.document_generation {
+            return;
+        }
         // Matches are sorted by page, so they are grouped by page rather than looked up
         // one at a time; a common word can have hundreds of thousands of them.
         let matches_by_page = || matches.chunk_by(|a, b| a.page_index == b.page_index);
@@ -1415,7 +1417,10 @@ impl SearchableItem for PdfView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(search_match) = matches.get(index) else {
+        let Some(search_match) = matches
+            .get(index)
+            .filter(|search_match| Some(search_match.generation) == self.document_generation)
+        else {
             return;
         };
         if let Some(search) = &mut self.search {
@@ -1462,18 +1467,7 @@ impl SearchableItem for PdfView {
         cx.background_spawn(async move {
             let pages = text.await;
             let started = Instant::now();
-            let mut matches = Vec::new();
-            for (page_index, page) in pages.iter().enumerate() {
-                for byte_range in query.search_str(&page.text) {
-                    if let Some(char_range) = page.char_range(byte_range) {
-                        matches.push(PdfMatch {
-                            generation,
-                            page_index,
-                            char_range,
-                        });
-                    }
-                }
-            }
+            let matches = find_text_matches(&query, &pages, generation);
             log::debug!(
                 "found {} PDF matches in {:?}",
                 matches.len(),
@@ -1494,13 +1488,23 @@ impl SearchableItem for PdfView {
         if matches.is_empty() {
             return None;
         }
-        let position = self.search_position.or_else(|| {
-            let layout = self.layout.as_ref()?;
-            let first_visible_page = layout
-                .pages_in_span(self.scroll.y, self.scroll.y + 1.0)
-                .start;
-            Some((first_visible_page, 0))
-        })?;
+        // Matches can share a starting character (e.g. inside a ligature), so the active
+        // match is kept rather than found again from its position.
+        if let Some(active_match) = self.search.as_ref().and_then(|search| search.active_match)
+            && matches
+                .get(active_match)
+                .is_some_and(|search_match| Some(search_match.position()) == self.search_position)
+        {
+            return Some(active_match);
+        }
+        let position = self.search_position.unwrap_or_else(|| {
+            let first_visible_page = self.layout.as_ref().map_or(0, |layout| {
+                layout
+                    .pages_in_span(self.scroll.y, self.scroll.y + 1.0)
+                    .start
+            });
+            (first_visible_page, 0)
+        });
         Some(match direction {
             Direction::Next => matches
                 .iter()
@@ -1512,6 +1516,30 @@ impl SearchableItem for PdfView {
                 .unwrap_or(matches.len() - 1),
         })
     }
+}
+
+fn find_text_matches(query: &SearchQuery, pages: &[PageText], generation: usize) -> Vec<PdfMatch> {
+    let mut matches: Vec<PdfMatch> = Vec::new();
+    for (page_index, page) in pages.iter().enumerate() {
+        for byte_range in query.search_str(&page.text) {
+            let Some(char_range) = page.char_range(byte_range) else {
+                continue;
+            };
+            // Every letter of an expanded ligature maps to the same character, so e.g. "f"
+            // matches twice in "ﬀ".
+            if matches.last().is_some_and(|previous| {
+                previous.page_index == page_index && previous.char_range == char_range
+            }) {
+                continue;
+            }
+            matches.push(PdfMatch {
+                generation,
+                page_index,
+                char_range,
+            });
+        }
+    }
+    matches
 }
 
 impl Focusable for PdfView {
@@ -1873,5 +1901,59 @@ mod persistence {
                 WHERE item_id = ? AND workspace_id = ?
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use util::paths::PathMatcher;
+
+    use super::*;
+    use crate::pdfium_worker::page_text_from_unicode;
+
+    #[test]
+    fn test_find_text_matches() {
+        // "di\u{fb00}erent off": the ligature is character 2.
+        let mut characters: Vec<u32> = "di".chars().map(|character| character as u32).collect();
+        characters.push(0xfb00);
+        characters.extend("erent off".chars().map(|character| character as u32));
+        let pages = vec![page_text_from_unicode(&characters), PageText::default()];
+
+        let query = SearchQuery::text(
+            "f",
+            false,
+            false,
+            false,
+            PathMatcher::default(),
+            PathMatcher::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        let ranges: Vec<_> = find_text_matches(&query, &pages, 3)
+            .into_iter()
+            .map(|search_match| {
+                assert_eq!(search_match.generation, 3);
+                (search_match.page_index, search_match.char_range)
+            })
+            .collect();
+        assert_eq!(ranges, vec![(0, 2..3), (0, 10..11), (0, 11..12)]);
+
+        let query = SearchQuery::text(
+            "different",
+            true,
+            false,
+            false,
+            PathMatcher::default(),
+            PathMatcher::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        let ranges: Vec<_> = find_text_matches(&query, &pages, 0)
+            .into_iter()
+            .map(|search_match| search_match.char_range)
+            .collect();
+        assert_eq!(ranges, vec![0..8]);
     }
 }

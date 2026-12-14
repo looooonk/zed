@@ -62,7 +62,6 @@ impl OpenDocument {
             .with_context(|| format!("failed to load page {}", page_index + 1))
     }
 
-    /// Returns the page, keeping it loaded for subsequent requests.
     fn cached_page(&mut self, page_index: usize) -> Result<&PdfPage<'static>> {
         match self
             .recent_pages
@@ -87,8 +86,8 @@ impl OpenDocument {
             .context("page cache is empty")
     }
 
-    /// Runs `f` with the page, using a cached one if there is one but without caching
-    /// pages that are needed only once, such as when extracting all text.
+    /// Doesn't cache the page it loads: extracting the text of a whole document would
+    /// otherwise evict the pages on screen.
     fn with_page<T>(&self, page_index: usize, f: impl FnOnce(&PdfPage) -> Result<T>) -> Result<T> {
         match self
             .recent_pages
@@ -225,6 +224,15 @@ fn library_candidates() -> Vec<PathBuf> {
         candidates.push(executable_dir.join(&library_name));
     }
     candidates
+}
+
+#[cfg(test)]
+pub(crate) fn page_text_from_unicode(characters: &[u32]) -> PageText {
+    let mut builder = PageTextBuilder::default();
+    for (char_index, character) in characters.iter().enumerate() {
+        builder.push_unicode(*character, char_index as u32);
+    }
+    builder.finish()
 }
 
 fn load_pdfium() -> Result<&'static Pdfium> {
@@ -450,7 +458,6 @@ pub struct PageText {
 }
 
 impl PageText {
-    /// Maps a byte range of `text` to the range of PDFium characters it covers.
     pub fn char_range(&self, byte_range: Range<usize>) -> Option<Range<u32>> {
         if byte_range.is_empty() {
             return None;
@@ -537,7 +544,6 @@ impl PageTextBuilder {
     }
 }
 
-/// Extracts the text of a page as low-priority work.
 pub async fn extract_page_text(
     document: Arc<DocumentHandle>,
     page_index: usize,
@@ -635,7 +641,6 @@ impl DisplayTransform {
     }
 }
 
-/// Computes the highlight rectangles of each character range on a page.
 pub async fn text_range_rects(
     document: Arc<DocumentHandle>,
     page_index: usize,
@@ -724,14 +729,6 @@ mod tests {
         assert!(tightly_packed_rows(vec![1, 2], 1, 1).is_err());
     }
 
-    fn page_text(characters: &[u32]) -> PageText {
-        let mut builder = PageTextBuilder::default();
-        for (char_index, character) in characters.iter().enumerate() {
-            builder.push_unicode(*character, char_index as u32);
-        }
-        builder.finish()
-    }
-
     fn unicode(text: &str) -> Vec<u32> {
         text.chars().map(|character| character as u32).collect()
     }
@@ -739,7 +736,7 @@ mod tests {
     #[test]
     fn test_page_text_normalization() {
         // Line breaks and runs of whitespace become single spaces.
-        let text = page_text(&unicode("one\r\ntwo  \tthree \r\n"));
+        let text = page_text_from_unicode(&unicode("one\r\ntwo  \tthree \r\n"));
         assert_eq!(text.text, "one two three");
         assert_eq!(text.char_range(4..7), Some(5..8));
 
@@ -747,18 +744,18 @@ mod tests {
         let mut characters = unicode("exam");
         characters.push(0x02);
         characters.extend(unicode("\r\nple"));
-        let text = page_text(&characters);
+        let text = page_text_from_unicode(&characters);
         assert_eq!(text.text, "example");
         assert_eq!(text.char_range(0..7), Some(0..10));
 
         // Ligatures are expanded, and every part maps to the ligature's character.
-        let text = page_text(&[0x66, 0xfb01, 0x6e, 0x64]);
+        let text = page_text_from_unicode(&[0x66, 0xfb01, 0x6e, 0x64]);
         assert_eq!(text.text, "ffind");
         assert_eq!(text.char_range(1..5), Some(1..4));
         assert_eq!(text.char_range(1..2), Some(1..2));
 
         // Multi-byte characters map every byte to the same character.
-        let text = page_text(&unicode("née"));
+        let text = page_text_from_unicode(&unicode("née"));
         assert_eq!(text.text.len(), 4);
         assert_eq!(text.char_range(1..3), Some(1..2));
         assert_eq!(text.char_range(0..0), None);
