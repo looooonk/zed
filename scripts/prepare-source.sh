@@ -98,6 +98,15 @@ else
 
     git checkout -q --detach "refs/tags/$tag^{commit}"
 
+    # These files only get one-line insertions (a dependency, an init call). Upstream
+    # often adds its own line at the same spot, which a normal 3-way merge reports as a
+    # conflict; a union merge keeps both lines. A real clash, such as upstream changing
+    # the neighboring line, then fails at compile time instead of here. The keymap JSON
+    # is deliberately not listed: a union merge there could silently duplicate keys.
+    info_dir="$(git rev-parse --absolute-git-dir)/info"
+    mkdir -p "$info_dir"
+    printf '%s merge=union\n' crates/zed/Cargo.toml crates/zed/src/main.rs >>"$info_dir/attributes"
+
     echo "Applying the patch onto $tag with git apply --3way"
     apply_log="$(mktemp)"
     if ! git apply --3way --whitespace=nowarn "$patch_file" >"$apply_log" 2>&1; then

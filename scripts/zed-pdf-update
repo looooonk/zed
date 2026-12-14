@@ -514,7 +514,9 @@ if zed_running; then
         log "Zed started while downloading; skipping the update"
         exit 0
     fi
-    warn "Zed is running. It keeps running the old version until you restart it."
+    # The running app loads PDFium lazily from the bundle path, which would then be the
+    # new bundle's copy; that only works if both builds use the same PDFium.
+    die "Zed is running. Quit Zed, then run zed-pdf-update again."
 fi
 
 # Replace, keeping the previous app for rollback.

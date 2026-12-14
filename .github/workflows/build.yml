@@ -47,8 +47,9 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       latest: ${{ steps.resolve.outputs.latest }}
-      build: ${{ steps.resolve.outputs.build }}
+      build: ${{ steps.decide.outputs.build }}
       replace: ${{ steps.resolve.outputs.replace }}
+      fork_sha: ${{ steps.resolve.outputs.fork_sha }}
     steps:
       - name: Resolve the upstream tag
         id: resolve
@@ -91,10 +92,11 @@ jobs:
           fi
 
           if [[ "$exists" == false || "$branch_changed" == true || "${INPUT_FORCE:-false}" == true ]]; then
-            build=true
+            want_build=true
           else
-            build=false
+            want_build=false
           fi
+          build=$want_build
           replace=false
           if [[ "$exists" == true && "$build" == true ]]; then
             replace=true
@@ -108,13 +110,66 @@ jobs:
             echo "tag=$tag"
             echo "release_tag=$release_tag"
             echo "latest=$latest"
-            echo "build=$build"
+            echo "want_build=$want_build"
             echo "replace=$replace"
+            echo "fork_sha=$fork_sha"
           } >>"$GITHUB_OUTPUT"
-          echo "Upstream latest stable: $upstream_latest. Target: $tag. Release $release_tag exists: $exists. $FORK_BRANCH at ${fork_sha:0:12}, changed since that release: $branch_changed. Build: $build." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Upstream latest stable: $upstream_latest. Target: $tag. Release $release_tag exists: $exists. $FORK_BRANCH at ${fork_sha:0:12}, changed since that release: $branch_changed. Wanted: $want_build." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # A build that failed for this exact upstream tag and pdf-viewer commit is not retried
+      # on every schedule; pushing a fix (a new commit), a new upstream release or `force`
+      # retries it. The marker is a cache entry, which GitHub evicts after a week unused.
+      - name: Look for an earlier failure of this tag and commit
+        id: failed
+        if: steps.resolve.outputs.want_build == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-failed
+          key: build-failed-${{ steps.resolve.outputs.tag }}-${{ steps.resolve.outputs.fork_sha }}
+          lookup-only: true
+
+      - name: Decide
+        id: decide
+        env:
+          WANT_BUILD: ${{ steps.resolve.outputs.want_build }}
+          FAILED_BEFORE: ${{ steps.failed.outputs.cache-hit }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          build="$WANT_BUILD"
+          if [[ "$build" == true && "$FAILED_BEFORE" == true && "${INPUT_FORCE:-false}" != true ]]; then
+            echo "::warning::A build of this upstream tag and pdf-viewer commit already failed; not retrying. Push a fix to pdf-viewer, or run the workflow with force."
+            build=false
+          fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+
+      # Applying the patch is cheap, so conflicts are found here rather than after
+      # setting up a macOS runner.
+      - name: Check out the CI scripts
+        if: steps.decide.outputs.build == 'true'
+        uses: actions/checkout@v5
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Check that pdf-viewer applies to ${{ steps.resolve.outputs.tag }}
+        if: steps.decide.outputs.build == 'true'
+        env:
+          FORK_REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: ci/scripts/prepare-source.sh "${{ steps.resolve.outputs.tag }}" zed-src
+
+      - name: Record the failure
+        if: (failure() || cancelled()) && steps.resolve.outputs.fork_sha != ''
+        run: mkdir -p .build-failed && date -u >.build-failed/when
+
+      - name: Save the failure marker
+        if: (failure() || cancelled()) && steps.resolve.outputs.fork_sha != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .build-failed
+          key: build-failed-${{ steps.resolve.outputs.tag }}-${{ steps.resolve.outputs.fork_sha }}
 
       - name: Keep the schedule enabled
-        if: github.event_name == 'schedule'
+        if: always() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -152,6 +207,8 @@ jobs:
         uses: actions/checkout@v5
         with:
           path: ci
+          # The build runs third-party build scripts for hours; don't leave a token on disk.
+          persist-credentials: false
 
       - name: Free disk space
         continue-on-error: true
@@ -244,7 +301,8 @@ jobs:
           FORK_SHA: ${{ steps.source.outputs.fork_sha }}
           BASE_TAG: ${{ steps.source.outputs.base_tag }}
           MODE: ${{ steps.source.outputs.mode }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # github.event.repository is not set for scheduled runs.
+          DEFAULT_BRANCH: fork-ci
         run: |
           set -euo pipefail
           repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
@@ -272,14 +330,32 @@ jobs:
           EOF
 
           if [[ "$REPLACE" == true ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Replacing the existing release $RELEASE_TAG"
-            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            # Upload over the existing assets, then update the notes last: the notes record
+            # the pdf-viewer commit, so a failure in between gets the release rebuilt.
+            echo "Updating the existing release $RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Zed $TAG with PDF viewer" \
+              --notes-file notes.md \
+              --latest="$LATEST"
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Zed $TAG with PDF viewer" \
+              --notes-file notes.md \
+              --latest="$LATEST"
           fi
-
-          gh release create "$RELEASE_TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Zed $TAG with PDF viewer" \
-            --notes-file notes.md \
-            --latest="$LATEST"
           echo "Published $repo_url/releases/tag/$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the failure
+        if: failure() || cancelled()
+        run: mkdir -p .build-failed && date -u >.build-failed/when
+
+      - name: Save the failure marker
+        if: failure() || cancelled()
+        uses: actions/cache/save@v4
+        with:
+          path: .build-failed
+          key: build-failed-${{ env.TAG }}-${{ needs.resolve.outputs.fork_sha }}

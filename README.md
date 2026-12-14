@@ -14,7 +14,10 @@ release automation. The editor code lives on the `pdf-viewer` branch.
   new commits since that release was built (each release records the commit in its notes), it:
   1. builds the source tree in the runner with `scripts/prepare-source.sh` (shallow fetches only). If the
      branch is based on that tag, it is used as is. Otherwise the diff `UPSTREAM_BASE..pdf-viewer`, minus
-     `Cargo.lock`, is applied onto the new tag with `git apply --3way`;
+     `Cargo.lock`, is applied onto the new tag with `git apply --3way`. The one-line insertions in
+     `crates/zed/Cargo.toml` and `crates/zed/src/main.rs` use a union merge, so upstream adding its own
+     line at the same spot is not a conflict. This step also runs on a Linux runner first, so conflicts
+     are reported without spending macOS time;
   2. runs upstream's `script/bundle-mac`, unmodified, on a `macos-15` runner. Without signing secrets it
      ad-hoc signs and skips notarization. `ZED_UPDATE_EXPLANATION` is set, which turns off Zed's own updater;
   3. adds `libpdfium.dylib` to `Zed.app/Contents/Frameworks`, ad-hoc signs and verifies the bundle, and
@@ -68,8 +71,13 @@ mv ~/Library/Caches/zed-pdf-update/Zed.app.previous /Applications/Zed.app
 
 ## When a build fails
 
-GitHub emails you when a scheduled run fails. If the "Prepare source" step says "rebase needed", it lists
-the conflicted files and shows the conflicts. Rebase `pdf-viewer` onto the new tag:
+GitHub emails you when a scheduled run fails. A failed upstream tag and `pdf-viewer` commit pair is not
+retried on later schedules (for up to a week); pushing to `pdf-viewer`, a new upstream release, or
+running the workflow with `force` retries it. Use `force` after a failure that was not your code's fault,
+such as a network error.
+
+If the "Check that pdf-viewer applies" step says "rebase needed", it lists the conflicted files and shows
+the conflicts. Rebase `pdf-viewer` onto the new tag:
 
 ```sh
 git fetch --depth 1 upstream refs/tags/v0.234.0:refs/tags/v0.234.0
@@ -83,7 +91,7 @@ git commit -am "Rebase onto v0.234.0"
 git push --force-with-lease origin pdf-viewer
 ```
 
-The next scheduled run retries, because the release does not exist yet. You can also run the workflow by
+The next scheduled run retries, because the branch has a new commit. You can also run the workflow by
 hand. Compile errors after an upstream API change are fixed the same way.
 
 Notes for the `pdf-viewer` branch:
