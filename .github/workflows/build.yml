@@ -180,7 +180,9 @@ jobs:
   build:
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
-    runs-on: macos-15 # Apple Silicon (arm64)
+    # Apple Silicon (arm64). Upstream's bundle-mac needs the macOS 26 SDK, which is the default
+    # Xcode only on this image; free-disk-space-mac.sh deletes every Xcode but the active one.
+    runs-on: macos-26
     timeout-minutes: 300
     permissions:
       contents: write

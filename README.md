@@ -18,7 +18,8 @@ release automation. The editor code lives on the `pdf-viewer` branch.
      `crates/zed/Cargo.toml` and `crates/zed/src/main.rs` use a union merge, so upstream adding its own
      line at the same spot is not a conflict. This step also runs on a Linux runner first, so conflicts
      are reported without spending macOS time;
-  2. runs upstream's `script/bundle-mac`, unmodified, on a `macos-15` runner. Without signing secrets it
+  2. runs upstream's `script/bundle-mac`, unmodified, on a `macos-26` runner
+     (its default Xcode has the macOS 26 SDK that upstream requires). Without signing secrets it
      ad-hoc signs and skips notarization. `ZED_UPDATE_EXPLANATION` is set, which turns off Zed's own updater;
   3. adds `libpdfium.dylib` to `Zed.app/Contents/Frameworks`, ad-hoc signs and verifies the bundle, and
      smoke tests it (`scripts/package-mac.sh`);
