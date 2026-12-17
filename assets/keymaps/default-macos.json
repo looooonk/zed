@@ -1700,6 +1700,8 @@
     "context": "PdfViewer",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-c": "editor::Copy",
+      "cmd-a": "editor::SelectAll",
       "cmd-f": "buffer_search::Deploy",
       "cmd-=": "pdf_viewer::ZoomIn",
       "cmd-+": "pdf_viewer::ZoomIn",

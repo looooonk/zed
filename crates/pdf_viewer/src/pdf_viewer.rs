@@ -1,5 +1,6 @@
 mod page_layout;
 mod pdfium_worker;
+mod text_selection;
 
 use std::{
     collections::HashMap,
@@ -10,22 +11,28 @@ use std::{
 };
 
 use anyhow::Context as _;
-use editor::{EditorSettings, items::entry_git_aware_label_color};
+use editor::{
+    EditorSettings,
+    actions::{Copy, SelectAll},
+    items::entry_git_aware_label_color,
+};
 use file_icons::FileIcons;
 use fs::{Fs, PathEventKind};
 use futures::{FutureExt as _, StreamExt as _, future::Shared};
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, Context, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render,
-    RenderImage, ScrollDelta, ScrollEvent, Style, Styled, StyledImage, Subscription, Task,
-    WeakEntity, Window, actions, div, fill, img, point, px, size,
+    AnyElement, App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners,
+    CursorStyle, DismissEvent, DispatchPhase, Element, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions,
+    anchored, deferred, div, fill, outline, point, px, size,
 };
 use persistence::PdfViewerDb;
 use project::{Project, ProjectEntryId, ProjectPath, search::SearchQuery};
 use settings::{SeedQuerySetting, Settings};
 use theme_settings::ThemeSettings;
-use ui::{Tooltip, prelude::*};
+use ui::{ContextMenu, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathExt};
 use workspace::{
     ItemId, ItemSettings, Pane, Workspace, WorkspaceId, delete_unloaded_items,
@@ -36,8 +43,9 @@ use workspace::{
     },
 };
 
-use crate::page_layout::{Anchor, PageLayout, clamp_zoom, fit_page_zoom, fit_width_zoom};
+use crate::page_layout::{Anchor, PageLayout, PageRect, clamp_zoom, fit_page_zoom, fit_width_zoom};
 use crate::pdfium_worker::{DocumentHandle, PageFraction, PageSize, PageText};
+use crate::text_selection::{PageChars, TextPosition, page_char_range};
 
 pub use crate::pdfium_worker::PDFIUM_LIBRARY_PATH_ENV;
 
@@ -85,6 +93,12 @@ const RERENDER_DEBOUNCE: Duration = Duration::from_millis(80);
 /// ahead of time and kept in memory.
 const PRERENDER_VIEWPORTS: f32 = 0.5;
 const KEEP_RENDERED_VIEWPORTS: f32 = 1.5;
+/// While a selection is dragged past the edge of the view, the view scrolls this many
+/// pixels per second for each pixel the pointer is past the edge, up to a maximum.
+const AUTOSCROLL_SPEED: f32 = 12.0;
+const AUTOSCROLL_MAX_DISTANCE: f32 = 250.0;
+const AUTOSCROLL_FIRST_STEP: Duration = Duration::from_millis(16);
+const AUTOSCROLL_MAX_STEP: Duration = Duration::from_millis(50);
 
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<PdfView>(cx);
@@ -407,6 +421,70 @@ impl SearchHighlights {
     }
 }
 
+enum PageCharsState {
+    Loading { _task: Task<()> },
+    Loaded(Arc<PageChars>),
+    Failed,
+}
+
+struct TextSelection {
+    generation: usize,
+    anchor: TextPosition,
+    head: TextPosition,
+}
+
+impl TextSelection {
+    fn range(&self) -> (TextPosition, TextPosition) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// What a drag selects: a double click selects words, a triple click whole lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SelectionUnit {
+    Character,
+    Word,
+    Line,
+}
+
+struct SelectionDrag {
+    unit: SelectionUnit,
+    /// The word or line that was clicked, which stays selected wherever the pointer goes.
+    initial: (TextPosition, TextPosition),
+    mouse_position: Point<Pixels>,
+    last_autoscroll: Option<Instant>,
+}
+
+struct TextHit {
+    position: TextPosition,
+    /// The character nearest to the point, if the page has any.
+    char_index: Option<usize>,
+    chars: Arc<PageChars>,
+}
+
+impl TextHit {
+    fn unit_range(&self, unit: SelectionUnit) -> (TextPosition, TextPosition) {
+        let page_index = self.position.page_index;
+        let range = match (unit, self.char_index) {
+            (SelectionUnit::Word, Some(char_index)) => self.chars.word_range(char_index),
+            (SelectionUnit::Line, Some(char_index)) => self.chars.line_range(char_index),
+            _ => return (self.position, self.position),
+        };
+        (
+            TextPosition::new(page_index, range.start),
+            TextPosition::new(page_index, range.end),
+        )
+    }
+}
+
 pub struct PdfView {
     pdf_item: Entity<PdfItem>,
     project: Entity<Project>,
@@ -429,6 +507,11 @@ pub struct PdfView {
     /// there. Cleared when the view is scrolled, so the next search starts from the view.
     search_position: Option<(usize, u32)>,
     first_paint_logged: Option<usize>,
+    /// The characters of the pages on and near the screen, for selecting text.
+    page_chars: HashMap<usize, PageCharsState>,
+    selection: Option<TextSelection>,
+    selection_drag: Option<SelectionDrag>,
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -456,6 +539,8 @@ impl PdfView {
                     this.document_generation = generation;
                     this.search = None;
                     this.match_to_reveal = None;
+                    this.selection = None;
+                    this.selection_drag = None;
                     cx.emit(SearchEvent::MatchesInvalidated);
                 }
                 cx.notify();
@@ -484,6 +569,10 @@ impl PdfView {
             match_to_reveal: None,
             search_position: None,
             first_paint_logged: None,
+            page_chars: HashMap::default(),
+            selection: None,
+            selection_drag: None,
+            context_menu: None,
             _subscriptions: subscriptions,
         }
     }
@@ -692,19 +781,23 @@ impl PdfView {
     }
 
     /// Computes the page layout for the current viewport, schedules any renders that are
-    /// needed, and builds the elements for the visible pages.
+    /// needed, and collects what to paint for the visible pages.
     fn layout_pages(
         &mut self,
         bounds: Bounds<Pixels>,
         scale_factor: f32,
         images_to_drop: &mut Vec<Arc<RenderImage>>,
-        highlights: &mut Vec<(Bounds<Pixels>, Hsla)>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> PagesFrame {
         let viewport_width = f32::from(bounds.size.width);
         let viewport_height = f32::from(bounds.size.height);
+        let mut frame = PagesFrame {
+            border_color: cx.theme().colors().border,
+            selecting: self.selection_drag.is_some(),
+            ..PagesFrame::default()
+        };
         let Some(document) = self.pdf_item.read(cx).document().cloned() else {
-            return div().into_any_element();
+            return frame;
         };
 
         if self
@@ -731,6 +824,8 @@ impl PdfView {
         {
             self.scroll = point(x - viewport_point.x, y - viewport_point.y);
         }
+        let scroll_before_autoscroll = self.scroll;
+        let autoscrolled = self.autoscroll_selection(bounds);
         self.reveal_match(&layout, viewport_width, viewport_height, &document, cx);
         let (scroll_x, scroll_y) = layout.clamp_scroll(
             (self.scroll.x, self.scroll.y),
@@ -738,10 +833,13 @@ impl PdfView {
             viewport_height,
         );
         self.scroll = point(scroll_x, scroll_y);
+        // Stops once the view can't scroll further.
+        frame.autoscrolling = autoscrolled && self.scroll != scroll_before_autoscroll;
 
         if self.displayed_generation != Some(document.generation) {
             self.displayed_generation = Some(document.generation);
             self.pending_renders.clear();
+            self.page_chars.clear();
             // Pages past the end of a document that got shorter will never be re-rendered.
             let page_count = page_sizes.len();
             self.rendered_pages.retain(|page_index, page| {
@@ -765,20 +863,26 @@ impl PdfView {
             scroll_y + viewport_height + keep_margin,
         );
 
-        // Visible pages first, so they are rendered before the ones just off screen.
+        // Visible pages first, so they are rendered before the ones just off screen, and
+        // renders before text, so that text never delays what's on screen.
         let render_order = visible_pages
             .clone()
-            .chain(prerender_pages.filter(|page_index| !visible_pages.contains(page_index)));
-        for page_index in render_order {
+            .chain(prerender_pages.filter(|page_index| !visible_pages.contains(page_index)))
+            .collect::<Vec<_>>();
+        for page_index in render_order.iter().copied() {
             if let Some(page) = layout.pages.get(page_index) {
-                let width = (page.width * scale_factor).round().max(1.0) as u32;
-                let height = (page.height * scale_factor).round().max(1.0) as u32;
+                let (width, height) = page_pixel_size(page, scale_factor);
                 self.ensure_page_rendered(&document, page_index, width, height, cx);
                 self.ensure_match_rects(&document, page_index, cx);
             }
         }
+        for page_index in render_order {
+            self.ensure_page_chars(&document, page_index, cx);
+        }
 
         self.pending_renders
+            .retain(|page_index, _| keep_pages.contains(page_index));
+        self.page_chars
             .retain(|page_index, _| keep_pages.contains(page_index));
         self.rendered_pages.retain(|page_index, page| {
             let keep = keep_pages.contains(page_index);
@@ -800,79 +904,419 @@ impl PdfView {
             );
         }
 
-        if let Some(search) = &self.search {
-            let match_color = cx.theme().colors().search_match_background;
-            let active_match_color = cx.theme().colors().search_active_match_background;
-            for page_index in visible_pages.clone() {
-                let (Some(page), Some(page_matches)) =
-                    (layout.pages.get(page_index), search.pages.get(&page_index))
-                else {
-                    continue;
-                };
-                let Some(rects) = &page_matches.rects else {
-                    continue;
-                };
+        let match_color = cx.theme().colors().search_match_background;
+        let active_match_color = cx.theme().colors().search_active_match_background;
+        let selection_color = selection_color(cx);
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.generation == document.generation)
+            .map(TextSelection::range);
+        for page_index in visible_pages {
+            let Some(page) = layout.pages.get(page_index) else {
+                continue;
+            };
+            let page_bounds = page_bounds(page, bounds.origin, self.scroll, scale_factor);
+            frame.pages.push(PageFrame {
+                bounds: page_bounds,
+                image: self
+                    .rendered_pages
+                    .get(&page_index)
+                    .map(|rendered| rendered.image.clone()),
+            });
+
+            if let Some(search) = &self.search
+                && let Some(page_matches) = search.pages.get(&page_index)
+                && let Some(rects) = &page_matches.rects
+            {
                 for (match_index, match_rects) in page_matches.match_indices.iter().zip(rects) {
                     let color = if search.active_match == Some(*match_index) {
                         active_match_color
                     } else {
                         match_color
                     };
-                    for rect in match_rects {
-                        let origin = point(
-                            bounds.origin.x + px(page.x - scroll_x + rect.left * page.width),
-                            bounds.origin.y + px(page.y - scroll_y + rect.top * page.height),
-                        );
-                        let rect_size = size(
-                            px((rect.right - rect.left) * page.width),
-                            px((rect.bottom - rect.top) * page.height),
-                        );
-                        highlights.push((Bounds::new(origin, rect_size), color));
-                    }
+                    frame.highlights.extend(
+                        match_rects
+                            .iter()
+                            .map(|rect| (fraction_bounds(page_bounds, rect), color)),
+                    );
+                }
+            }
+
+            if let Some(PageCharsState::Loaded(chars)) = self.page_chars.get(&page_index) {
+                frame.text_lines.extend(
+                    chars
+                        .lines
+                        .iter()
+                        .map(|line| fraction_bounds(page_bounds, line)),
+                );
+                if let Some((start, end)) = selection
+                    && let Some(range) = page_char_range(start, end, page_index, chars.chars.len())
+                {
+                    frame.highlights.extend(
+                        chars
+                            .selection_rects(range)
+                            .iter()
+                            .map(|rect| (fraction_bounds(page_bounds, rect), selection_color)),
+                    );
                 }
             }
         }
 
-        let page_background = gpui::white();
-        let border_color = cx.theme().colors().border;
-        let pages = visible_pages.filter_map(|page_index| {
-            let page = layout.pages.get(page_index)?;
-            let image = self
-                .rendered_pages
-                .get(&page_index)
-                .map(|rendered| rendered.image.clone());
-            Some(
-                div()
-                    .absolute()
-                    .left(px(page.x - scroll_x))
-                    .top(px(page.y - scroll_y))
-                    .w(px(page.width))
-                    .h(px(page.height))
-                    .bg(page_background)
-                    .border_1()
-                    .border_color(border_color)
-                    .when_some(image, |this, image| {
-                        this.child(
-                            img(image)
-                                .id(ElementId::NamedInteger(
-                                    "pdf-page".into(),
-                                    page_index as u64,
-                                ))
-                                .size_full()
-                                .object_fit(ObjectFit::Fill),
-                        )
-                    }),
-            )
-        });
-        let element = div()
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .children(pages)
-            .into_any_element();
-
         self.layout = Some(layout);
-        element
+        if frame.autoscrolling {
+            self.update_drag_selection(cx);
+        }
+        frame
+    }
+
+    /// Scrolls the view while a selection is dragged past its edges. Returns whether it
+    /// scrolled.
+    fn autoscroll_selection(&mut self, bounds: Bounds<Pixels>) -> bool {
+        let Some(drag) = self.selection_drag.as_mut() else {
+            return false;
+        };
+        let distance_past = |position: Pixels, start: Pixels, end: Pixels| {
+            let distance = if position < start {
+                f32::from(position - start)
+            } else if position > end {
+                f32::from(position - end)
+            } else {
+                0.0
+            };
+            distance.clamp(-AUTOSCROLL_MAX_DISTANCE, AUTOSCROLL_MAX_DISTANCE)
+        };
+        let distance_x = distance_past(drag.mouse_position.x, bounds.left(), bounds.right());
+        let distance_y = distance_past(drag.mouse_position.y, bounds.top(), bounds.bottom());
+        if distance_x == 0.0 && distance_y == 0.0 {
+            drag.last_autoscroll = None;
+            return false;
+        }
+        // Scrolled by elapsed time, so the speed doesn't depend on the frame rate.
+        let now = Instant::now();
+        let elapsed = drag
+            .last_autoscroll
+            .map_or(AUTOSCROLL_FIRST_STEP, |last| now.duration_since(last))
+            .min(AUTOSCROLL_MAX_STEP)
+            .as_secs_f32();
+        drag.last_autoscroll = Some(now);
+        self.scroll.x += distance_x * AUTOSCROLL_SPEED * elapsed;
+        self.scroll.y += distance_y * AUTOSCROLL_SPEED * elapsed;
+        self.pending_anchor = None;
+        self.match_to_reveal = None;
+        self.search_position = None;
+        true
+    }
+
+    fn ensure_page_chars(
+        &mut self,
+        document: &Arc<LoadedDocument>,
+        page_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page_chars.contains_key(&page_index) {
+            return;
+        }
+        let Some(page_size) = document.page_sizes.get(page_index).copied() else {
+            return;
+        };
+        let handle = document.handle.clone();
+        let generation = document.generation;
+        let task = cx.spawn(async move |this, cx| {
+            let result = match pdfium_worker::extract_page_chars(handle, page_index).await {
+                Ok(chars) => Ok(cx
+                    .background_spawn(async move { PageChars::new(chars, page_size) })
+                    .await),
+                Err(error) => Err(error),
+            };
+            this.update(cx, |this, cx| {
+                let is_current = this.displayed_generation == Some(generation)
+                    && matches!(
+                        this.page_chars.get(&page_index),
+                        Some(PageCharsState::Loading { .. })
+                    );
+                if !is_current {
+                    return;
+                }
+                match result {
+                    Ok(chars) => {
+                        this.page_chars
+                            .insert(page_index, PageCharsState::Loaded(Arc::new(chars)));
+                        // A drag over this page couldn't find a character until now.
+                        this.update_drag_selection(cx);
+                    }
+                    Err(error) => {
+                        log::error!(
+                            "failed to read the characters of PDF page {}: {error:#}",
+                            page_index + 1
+                        );
+                        this.page_chars.insert(page_index, PageCharsState::Failed);
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+        self.page_chars
+            .insert(page_index, PageCharsState::Loading { _task: task });
+    }
+
+    /// Finds the text position at a point in the window. A point between pages belongs to
+    /// the nearest page.
+    fn hit_test(&self, position: Point<Pixels>) -> Option<TextHit> {
+        let layout = self.layout.as_ref()?;
+        let bounds = self.viewport_bounds?;
+        let x = f32::from(position.x - bounds.origin.x) + self.scroll.x;
+        let y = f32::from(position.y - bounds.origin.y) + self.scroll.y;
+        let page_index = layout.page_at(y)?;
+        let page = layout.pages.get(page_index)?;
+        let Some(PageCharsState::Loaded(chars)) = self.page_chars.get(&page_index) else {
+            return None;
+        };
+        if page.width <= 0.0 || page.height <= 0.0 {
+            return None;
+        }
+        let hit = chars.hit_test((x - page.x) / page.width, (y - page.y) / page.height);
+        Some(TextHit {
+            // A page without text still takes part in a selection that spans it.
+            position: TextPosition::new(page_index, hit.as_ref().map_or(0, |hit| hit.caret)),
+            char_index: hit.map(|hit| hit.char_index),
+            chars: chars.clone(),
+        })
+    }
+
+    fn begin_selection(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(generation) = self.document_generation else {
+            return;
+        };
+        let Some(hit) = self.hit_test(event.position) else {
+            if self.selection.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        let unit = match event.click_count {
+            0 | 1 => SelectionUnit::Character,
+            2 => SelectionUnit::Word,
+            _ => SelectionUnit::Line,
+        };
+        let extended_selection = self.selection.as_mut().filter(|selection| {
+            event.modifiers.shift
+                && unit == SelectionUnit::Character
+                && selection.generation == generation
+        });
+        let initial = match extended_selection {
+            Some(selection) => {
+                selection.head = hit.position;
+                (selection.anchor, selection.anchor)
+            }
+            None => {
+                let (start, end) = hit.unit_range(unit);
+                self.selection = Some(TextSelection {
+                    generation,
+                    anchor: start,
+                    head: end,
+                });
+                (start, end)
+            }
+        };
+        self.selection_drag = Some(SelectionDrag {
+            unit,
+            initial,
+            mouse_position: event.position,
+            last_autoscroll: None,
+        });
+        cx.notify();
+    }
+
+    fn drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.selection_drag.as_mut() else {
+            return;
+        };
+        drag.mouse_position = position;
+        self.update_drag_selection(cx);
+        // Past the edges of the view, the next frame scrolls it.
+        if self
+            .viewport_bounds
+            .is_some_and(|bounds| !bounds.contains(&position))
+        {
+            cx.notify();
+        }
+    }
+
+    /// Moves the selection's head to the text under the pointer.
+    fn update_drag_selection(&mut self, cx: &mut Context<Self>) {
+        let (Some(drag), Some(bounds)) = (self.selection_drag.as_ref(), self.viewport_bounds)
+        else {
+            return;
+        };
+        // Past the edges of the view, the selection follows the text at the edge.
+        let position = point(
+            drag.mouse_position.x.clamp(bounds.left(), bounds.right()),
+            drag.mouse_position.y.clamp(bounds.top(), bounds.bottom()),
+        );
+        let Some(hit) = self.hit_test(position) else {
+            return;
+        };
+        let (unit_start, unit_end) = hit.unit_range(drag.unit);
+        let (initial_start, initial_end) = drag.initial;
+        let (anchor, head) = if unit_start < initial_start {
+            (initial_end, unit_start)
+        } else {
+            (initial_start, unit_end.max(initial_end))
+        };
+        if let Some(selection) = self.selection.as_mut()
+            && (selection.anchor != anchor || selection.head != head)
+        {
+            selection.anchor = anchor;
+            selection.head = head;
+            cx.notify();
+        }
+    }
+
+    fn end_selection_drag(&mut self, cx: &mut Context<Self>) {
+        if self.selection_drag.take().is_some() {
+            if self.selection.as_ref().is_some_and(TextSelection::is_empty) {
+                self.selection = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn current_selection(&self) -> Option<&TextSelection> {
+        self.selection.as_ref().filter(|selection| {
+            !selection.is_empty() && Some(selection.generation) == self.document_generation
+        })
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(generation), Some(page_count)) = (self.document_generation, self.page_count(cx))
+        else {
+            return;
+        };
+        let Some(last_page) = page_count.checked_sub(1) else {
+            return;
+        };
+        self.selection = Some(TextSelection {
+            generation,
+            anchor: TextPosition::new(0, 0),
+            head: TextPosition::page_end(last_page),
+        });
+        self.selection_drag = None;
+        cx.notify();
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, end)) = self.current_selection().map(TextSelection::range) else {
+            return;
+        };
+        let Some(document) = self.pdf_item.read(cx).document().cloned() else {
+            return;
+        };
+        let last_page = end
+            .page_index
+            .min(document.page_sizes.len().saturating_sub(1));
+        let pages = (start.page_index..=last_page)
+            .map(|page_index| match self.page_chars.get(&page_index) {
+                Some(PageCharsState::Loaded(chars)) => (page_index, Some(chars.clone())),
+                _ => (page_index, None),
+            })
+            .collect::<Vec<_>>();
+        let page_text = move |chars: &PageChars, page_index: usize| {
+            let mut text = String::new();
+            if let Some(range) = page_char_range(start, end, page_index, chars.chars.len()) {
+                chars.push_text(range, &mut text);
+            }
+            text
+        };
+
+        // A selection on the pages on screen is copied right away. The characters of other
+        // pages are read from the document first.
+        if pages.iter().all(|(_, chars)| chars.is_some()) {
+            let mut text = String::new();
+            for (page_index, chars) in &pages {
+                if let Some(chars) = chars {
+                    text_selection::append_page_text(&mut text, &page_text(chars, *page_index));
+                }
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return;
+        }
+        cx.spawn(async move |_, cx| {
+            let started = Instant::now();
+            let mut text = String::new();
+            for (page_index, chars) in pages {
+                let chars = match chars {
+                    Some(chars) => chars,
+                    None => {
+                        let page_size = document.page_sizes[page_index];
+                        match pdfium_worker::extract_page_chars_for_copy(
+                            document.handle.clone(),
+                            page_index,
+                        )
+                        .await
+                        {
+                            Ok(chars) => Arc::new(
+                                cx.background_spawn(
+                                    async move { PageChars::new(chars, page_size) },
+                                )
+                                .await,
+                            ),
+                            Err(error) => {
+                                log::error!(
+                                    "failed to copy the text of PDF page {}: {error:#}",
+                                    page_index + 1
+                                );
+                                return;
+                            }
+                        }
+                    }
+                };
+                text_selection::append_page_text(&mut text, &page_text(&chars, page_index));
+            }
+            log::debug!(
+                "copied {} characters of PDF text in {:?}",
+                text.len(),
+                started.elapsed()
+            );
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+        })
+        .detach();
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_selection = self.current_selection().is_some();
+        let focus_handle = self.focus_handle.clone();
+        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.context(focus_handle)
+                .action_disabled_when(!has_selection, "Copy", Box::new(Copy))
+                .action("Select All", Box::new(SelectAll))
+        });
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe_in(
+            &context_menu,
+            window,
+            |this, _, _: &DismissEvent, window, cx| {
+                if this
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|(context_menu, _, _)| {
+                        context_menu.focus_handle(cx).contains_focused(window, cx)
+                    })
+                {
+                    cx.focus_self(window);
+                }
+                this.context_menu.take();
+                cx.notify();
+            },
+        );
+        self.context_menu = Some((context_menu, position, subscription));
+        cx.notify();
     }
 
     fn ensure_page_rendered(
@@ -1166,13 +1610,87 @@ impl PdfView {
     }
 }
 
+struct PageFrame {
+    bounds: Bounds<Pixels>,
+    image: Option<Arc<RenderImage>>,
+}
+
+/// What a frame of the pages area paints.
+#[derive(Default)]
+struct PagesFrame {
+    pages: Vec<PageFrame>,
+    border_color: Hsla,
+    /// Translucent rectangles over the pages: search matches, then the selection.
+    highlights: Vec<(Bounds<Pixels>, Hsla)>,
+    /// Lines of text, where the pointer shows a text cursor.
+    text_lines: Vec<Bounds<Pixels>>,
+    selecting: bool,
+    autoscrolling: bool,
+}
+
+/// The size in device pixels that a page is rendered at.
+fn page_pixel_size(page: &PageRect, scale_factor: f32) -> (u32, u32) {
+    (
+        (page.width * scale_factor).round().max(1.0) as u32,
+        (page.height * scale_factor).round().max(1.0) as u32,
+    )
+}
+
+/// Where a page is drawn in the window: aligned to device pixels and exactly the size of
+/// its rendering, so that the rendering is drawn pixel for pixel, without resampling.
+fn page_bounds(
+    page: &PageRect,
+    origin: Point<Pixels>,
+    scroll: Point<f32>,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    let snap = |value: f32| (value * scale_factor).round() / scale_factor;
+    let (width, height) = page_pixel_size(page, scale_factor);
+    Bounds::new(
+        point(
+            px(snap(f32::from(origin.x) + page.x - scroll.x)),
+            px(snap(f32::from(origin.y) + page.y - scroll.y)),
+        ),
+        size(
+            px(width as f32 / scale_factor),
+            px(height as f32 / scale_factor),
+        ),
+    )
+}
+
+/// Rectangles that share an edge on the page share it on screen too, so adjacent
+/// highlights neither overlap nor leave a gap between them.
+fn fraction_bounds(page_bounds: Bounds<Pixels>, rect: &PageFraction) -> Bounds<Pixels> {
+    let origin = page_bounds.origin;
+    let page_size = page_bounds.size;
+    Bounds::from_corners(
+        point(
+            origin.x + page_size.width * rect.left,
+            origin.y + page_size.height * rect.top,
+        ),
+        point(
+            origin.x + page_size.width * rect.right,
+            origin.y + page_size.height * rect.bottom,
+        ),
+    )
+}
+
+fn selection_color(cx: &App) -> Hsla {
+    let mut color = cx.theme().players().local().selection;
+    // Themes choose the selection color for their editor background, but pages are white,
+    // so the opacity is kept in a range that stays visible and keeps text readable.
+    color.a = color.a.clamp(0.25, 0.4);
+    color
+}
+
 struct PdfPagesElement {
     view: Entity<PdfView>,
 }
 
 struct PdfPagesPrepaint {
-    element: AnyElement,
-    highlights: Vec<(Bounds<Pixels>, Hsla)>,
+    frame: PagesFrame,
+    hitbox: Hitbox,
+    line_hitboxes: Vec<Hitbox>,
 }
 
 impl Element for PdfPagesElement {
@@ -1218,23 +1736,26 @@ impl Element for PdfPagesElement {
     ) -> Self::PrepaintState {
         let scale_factor = window.scale_factor();
         let mut images_to_drop = Vec::new();
-        let mut highlights = Vec::new();
-        let mut element = self.view.update(cx, |view, cx| {
-            view.layout_pages(
-                bounds,
-                scale_factor,
-                &mut images_to_drop,
-                &mut highlights,
-                cx,
-            )
+        let frame = self.view.update(cx, |view, cx| {
+            view.layout_pages(bounds, scale_factor, &mut images_to_drop, cx)
         });
         for image in images_to_drop {
             cx.drop_image(image, Some(window));
         }
-        element.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        if frame.autoscrolling {
+            let view = self.view.clone();
+            window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
+        }
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let line_hitboxes = frame
+            .text_lines
+            .iter()
+            .map(|line| window.insert_hitbox(*line, HitboxBehavior::Normal))
+            .collect();
         Some(PdfPagesPrepaint {
-            element,
-            highlights,
+            frame,
+            hitbox,
+            line_hitboxes,
         })
     }
 
@@ -1246,17 +1767,98 @@ impl Element for PdfPagesElement {
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        let Some(mut prepaint) = prepaint.take() else {
+        let Some(PdfPagesPrepaint {
+            frame,
+            hitbox,
+            line_hitboxes,
+        }) = prepaint.take()
+        else {
             return;
         };
-        prepaint.element.paint(window, cx);
-        // Highlights are painted directly rather than as elements, since a common word can
-        // have thousands of matches on screen.
+        // Pages and highlights are painted directly rather than as elements, since a common
+        // word can have thousands of matches on screen.
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (highlight_bounds, color) in prepaint.highlights {
-                window.paint_quad(fill(highlight_bounds, color));
+            for page in &frame.pages {
+                // The border goes around the page rather than over its edges.
+                window.paint_quad(outline(
+                    page.bounds.dilate(px(1.)),
+                    frame.border_color,
+                    BorderStyle::Solid,
+                ));
+                window.paint_quad(fill(page.bounds, gpui::white()));
+                if let Some(image) = &page.image {
+                    window
+                        .paint_image(
+                            page.bounds,
+                            page.bounds,
+                            Corners::default(),
+                            image.clone(),
+                            0,
+                            false,
+                        )
+                        .log_err();
+                }
+            }
+            for (highlight_bounds, color) in &frame.highlights {
+                window.paint_quad(fill(*highlight_bounds, *color));
+            }
+        });
+
+        for line_hitbox in &line_hitboxes {
+            window.set_cursor_style(CursorStyle::IBeam, line_hitbox);
+        }
+        if frame.selecting {
+            window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+        }
+
+        window.on_mouse_event({
+            let view = self.view.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                    return;
+                }
+                match event.button {
+                    MouseButton::Left => {
+                        view.update(cx, |view, cx| view.begin_selection(event, cx));
+                    }
+                    MouseButton::Right => {
+                        view.update(cx, |view, cx| {
+                            view.deploy_context_menu(event.position, window, cx)
+                        });
+                        // Keeps the view from taking focus back from the menu.
+                        window.prevent_default();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // Listened to on the whole window, so that a drag continues outside the view.
+        window.on_mouse_event({
+            let view = self.view.clone();
+            move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble || view.read(cx).selection_drag.is_none() {
+                    return;
+                }
+                view.update(cx, |view, cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        view.drag_selection(event.position, cx);
+                    } else {
+                        view.end_selection_drag(cx);
+                    }
+                });
+            }
+        });
+        window.on_mouse_event({
+            let view = self.view.clone();
+            move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && view.read(cx).selection_drag.is_some()
+                {
+                    view.update(cx, |view, cx| view.end_selection_drag(cx));
+                }
             }
         });
     }
@@ -1596,9 +2198,20 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::scroll_right))
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::select_all))
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(content)
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(gpui::Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
     }
 }
 

@@ -641,6 +641,90 @@ impl DisplayTransform {
     }
 }
 
+/// A character of a page's text, and where it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageChar {
+    pub unicode: u32,
+    /// `None` for characters that aren't drawn, such as the spaces and line breaks PDFium
+    /// infers between words and lines.
+    pub bounds: Option<PageFraction>,
+}
+
+/// Reads every character of a page with its bounds. The bounds span the font's full
+/// height rather than each glyph's shape, so a line of text has an even height.
+/// Reads the characters of a page on screen, with where they are drawn.
+pub async fn extract_page_chars(
+    document: Arc<DocumentHandle>,
+    page_index: usize,
+) -> Result<Vec<PageChar>> {
+    let receiver = run_job(Priority::High, move |state| {
+        let page = state.document_mut(&document)?.cached_page(page_index)?;
+        read_page_chars(page, page_index)
+    });
+    receive(receiver).await
+}
+
+/// Reads the characters of a page for copying its text. Pages off screen are read without
+/// displacing the pages on screen from the cache, and after anything the screen waits for.
+pub async fn extract_page_chars_for_copy(
+    document: Arc<DocumentHandle>,
+    page_index: usize,
+) -> Result<Vec<PageChar>> {
+    let receiver = run_job(Priority::Low, move |state| {
+        state
+            .document(&document)?
+            .with_page(page_index, |page| read_page_chars(page, page_index))
+    });
+    receive(receiver).await
+}
+
+fn read_page_chars(page: &PdfPage, page_index: usize) -> Result<Vec<PageChar>> {
+    let started = Instant::now();
+    let transform = DisplayTransform::new(page)?;
+    let text = page
+        .text()
+        .map_err(pdfium_error)
+        .with_context(|| format!("failed to read the text of page {}", page_index + 1))?;
+    let chars = text
+        .chars()
+        .iter()
+        .map(|character| {
+            let bounds = if character.is_generated().unwrap_or(false) {
+                None
+            } else {
+                character
+                    .loose_bounds()
+                    .ok()
+                    .map(|bounds| {
+                        transform.rect(
+                            bounds.left().value,
+                            bounds.bottom().value,
+                            bounds.right().value,
+                            bounds.top().value,
+                        )
+                    })
+                    .filter(|rect| {
+                        rect.left.is_finite()
+                            && rect.top.is_finite()
+                            && rect.right > rect.left
+                            && rect.bottom > rect.top
+                    })
+            };
+            PageChar {
+                unicode: character.unicode_value(),
+                bounds,
+            }
+        })
+        .collect::<Vec<_>>();
+    log::trace!(
+        "read {} characters of PDF page {} in {:?}",
+        chars.len(),
+        page_index + 1,
+        started.elapsed()
+    );
+    Ok(chars)
+}
+
 pub async fn text_range_rects(
     document: Arc<DocumentHandle>,
     page_index: usize,
@@ -826,6 +910,64 @@ trailer <</Root 1 0 R>>
             assert!((0.55..0.7).contains(&rect.right), "{rect:?}");
             assert!((0.03..0.07).contains(&rect.top), "{rect:?}");
             assert!((0.2..0.35).contains(&rect.bottom), "{rect:?}");
+        });
+    }
+
+    // Requires the PDFium library, so it only runs when ZED_PDFIUM_LIBRARY_PATH is set.
+    #[test]
+    fn test_page_chars_selection() {
+        use crate::text_selection::PageChars;
+
+        if std::env::var_os(PDFIUM_LIBRARY_PATH_ENV).is_none() {
+            eprintln!("skipping: {PDFIUM_LIBRARY_PATH_ENV} is not set");
+            return;
+        }
+        futures::executor::block_on(async {
+            let document = open_document(text_pdf(0)).await.unwrap();
+            let chars = extract_page_chars(document.handle.clone(), 0)
+                .await
+                .unwrap();
+            let unicode = chars.iter().map(|char| char.unicode).collect::<Vec<_>>();
+            assert_eq!(
+                String::from_iter(unicode.iter().filter_map(|c| char::from_u32(*c))),
+                "Hello World"
+            );
+            assert_eq!(
+                extract_page_chars_for_copy(document.handle.clone(), 0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|char| char.unicode)
+                    .collect::<Vec<_>>(),
+                unicode
+            );
+            let chars = PageChars::new(chars, document.page_sizes[0]);
+            assert_eq!(chars.lines.len(), 1, "{:?}", chars.lines);
+
+            // A point inside "World" selects that word.
+            let hit = chars.hit_test(0.5, 0.45).unwrap();
+            let word = chars.word_range(hit.char_index);
+            let mut text = String::new();
+            chars.push_text(word.clone(), &mut text);
+            assert_eq!(text, "World");
+            let [rect] = chars.selection_rects(word)[..] else {
+                panic!("expected one rectangle");
+            };
+            assert!((0.3..0.45).contains(&rect.left), "{rect:?}");
+            assert!((0.5..0.75).contains(&rect.right), "{rect:?}");
+
+            // On the rotated page the line runs down the page, and the hit test follows it.
+            let document = open_document(text_pdf(90)).await.unwrap();
+            let chars = extract_page_chars(document.handle.clone(), 0)
+                .await
+                .unwrap();
+            let chars = PageChars::new(chars, document.page_sizes[0]);
+            let first = chars.lines[0];
+            let hit = chars
+                .hit_test((first.left + first.right) / 2.0, first.top + 0.01)
+                .unwrap();
+            assert_eq!(hit.char_index, 0);
+            assert_eq!(hit.caret, 0);
         });
     }
 
