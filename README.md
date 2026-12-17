@@ -61,6 +61,9 @@ Open a `.pdf` from the project panel or the file finder. The view reloads when t
   `cmd`+scroll and pinch zoom around the pointer.
 - `left`/`right` go to the previous/next page, `home`/`end` (or `cmd-up`/`cmd-down`) to the first/last,
   `space`/`shift-space` scroll by a screen.
+- Drag to select text, double-click for a word, triple-click for a line, `shift`-click to extend.
+  Dragging past the edge of the view scrolls it. `cmd-c` copies, `cmd-a` selects all, and right-click
+  offers both.
 
 To see how long opening, the first paint, text extraction and searches take, quit Zed and start it with
 `ZED_LOG=pdf_viewer=debug /Applications/Zed.app/Contents/MacOS/zed`. The times go to
